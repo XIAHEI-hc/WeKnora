@@ -1,0 +1,150 @@
+# End-to-end deployment used by the upstream-sync regression suite.
+#
+# It runs the fork's own build artifact next to the real deployment database
+# (ParadeDB), Redis, an OpenAI-compatible model stub and two mock embedding
+# hosts. Everything is throwaway: no existing volume, no production network.
+#
+#   cd e2e/upstream-sync
+#   E2E_PG_IMAGE=paradedb/paradedb:v0.22.6-pg17 docker compose up -d
+#   python3 run_e2e.py
+#
+# The app binary must exist at ../../.local-build/WeKnora (see README.md).
+
+name: weknora-e2e
+
+services:
+  pg:
+    image: ${E2E_PG_IMAGE:-paradedb/paradedb:v0.25.11-pg17}
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: WeKnora
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d WeKnora"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7.0-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  llm:
+    image: python:3.12-slim
+    command: ["python3", "/app/server.py", "--port", "8000"]
+    volumes:
+      - ./mock-llm:/app:ro
+
+  pixlab-host:
+    image: python:3.12-slim
+    command:
+      - python3
+      - /app/server.py
+      - --port
+      - "9001"
+      - --platform
+      - pixlab
+      - --header-prefix
+      - X-PixLab
+      - --key-id
+      - pixlab-e2e-key
+      - --secret
+      - ${PIXLAB_SECRET:-pixlab-e2e-secret-0123456789abcdef0123456789abcdef}
+    volumes:
+      - ./mock-host:/app:ro
+    ports:
+      - "9001:9001"
+
+  memorylab-host:
+    image: python:3.12-slim
+    command:
+      - python3
+      - /app/server.py
+      - --port
+      - "9002"
+      - --platform
+      - memorylab
+      - --header-prefix
+      - X-MemoryLab
+      - --key-id
+      - memorylab-e2e-key
+      - --secret
+      - ${MEMORYLAB_SECRET:-memorylab-e2e-secret-0123456789abcdef0123456789abcd}
+    volumes:
+      - ./mock-host:/app:ro
+    ports:
+      - "9002:9002"
+
+  app:
+    image: ${E2E_APP_IMAGE:-golang:1.26-bookworm}
+    working_dir: /src
+    entrypoint: ["/src/.local-build/WeKnora"]
+    environment:
+      GIN_MODE: release
+      DB_DRIVER: postgres
+      DB_HOST: pg
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: WeKnora
+      REDIS_ADDR: redis:6379
+      REDIS_DB: "0"
+      RETRIEVE_DRIVER: postgres
+      STORAGE_TYPE: local
+      AUTO_MIGRATE: "true"
+      AUTO_RECOVER_DIRTY: "true"
+      # The sandbox has no egress to extensions.duckdb.org; the app documents
+      # this switch for locked-down runtimes and otherwise hangs at startup.
+      DUCKDB_SKIP_EXTENSION_LOAD: "1"
+      # The model endpoint is a private docker-network host; the app refuses
+      # private addresses unless the operator whitelists them.
+      SSRF_WHITELIST_EXTRA: llm
+      JWT_SECRET: e2e-only-jwt-secret-0123456789abcdef0123456789abcdef
+      # Workbench: both registered hosts, distinct credentials and namespaces.
+      PIXLAB_BRIDGE_ENABLED: "true"
+      PIXLAB_INTERNAL_BASE_URL: http://pixlab-host:9001
+      PIXLAB_BACKCHANNEL_KEY_ID: pixlab-e2e-key
+      PIXLAB_BACKCHANNEL_SECRET: ${PIXLAB_SECRET:-pixlab-e2e-secret-0123456789abcdef0123456789abcdef}
+      PIXLAB_WORKBENCH_SESSION_TTL: "3600"
+      PIXLAB_PUBLIC_ORIGIN: http://127.0.0.1:8088
+      MEMORYLAB_BRIDGE_ENABLED: "true"
+      MEMORYLAB_PROJECT_CODE: MEMORYLAB_MRA
+      MEMORYLAB_INTERNAL_BASE_URL: http://memorylab-host:9002
+      MEMORYLAB_BACKCHANNEL_KEY_ID: memorylab-e2e-key
+      MEMORYLAB_BACKCHANNEL_SECRET: ${MEMORYLAB_SECRET:-memorylab-e2e-secret-0123456789abcdef0123456789abcd}
+      MEMORYLAB_WORKBENCH_SESSION_TTL: "3600"
+      MEMORYLAB_PUBLIC_ORIGIN: http://127.0.0.1:8088
+    volumes:
+      - ../..:/src:ro
+      - app-data:/data/files
+      # gojieba loads its dictionary from the Go module cache; the release
+      # image copies it there, a plain golang base image does not.
+      - ../../.local-build/jieba-dict:/go/pkg/mod/github.com/yanyiwu/gojieba@v1.4.7/deps/cppjieba/dict:ro
+    ports:
+      - "8080:8080"
+    # A cold volume start can still race the database handshake.
+    restart: on-failure
+    depends_on:
+      pg:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  web:
+    image: nginx:alpine
+    volumes:
+      - ../../frontend/dist:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8088:80"
+    depends_on:
+      - app
+
+volumes:
+  pg-data:
+  app-data:
