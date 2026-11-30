@@ -16,9 +16,16 @@ import (
 // request CI runs on the merge with the current main.
 func TestMigrationDirectoriesLoad(t *testing.T) {
 	root := sqliteRepoRoot(t)
-	for _, dir := range []string{"versioned", "sqlite"} {
-		src, err := source.Open("file://" + filepath.Join(root, "migrations", dir))
-		require.NoError(t, err, "migrations/%s must load", dir)
+	for _, dir := range []string{
+		filepath.Join("migrations", "versioned"),
+		filepath.Join("migrations", "sqlite"),
+		// The fork owns this chain; it keeps its own version table so upstream
+		// releases can never collide with a fork migration number.
+		filepath.Join("migrations", "ext", "versioned"),
+		filepath.Join("migrations", "ext", "sqlite"),
+	} {
+		src, err := source.Open("file://" + filepath.Join(root, dir))
+		require.NoError(t, err, "%s must load", dir)
 		require.NoError(t, src.Close())
 	}
 }

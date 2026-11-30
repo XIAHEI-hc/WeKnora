@@ -190,6 +190,20 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 		}
 	}
 
+	// A database migrated by the pre-v0.9.1 fork sits on a version number that
+	// the upstream chain now uses for a different migration. Rewind it first so
+	// those upstream migrations actually run; fork-only objects live in the
+	// extension chain and are untouched by the rewind.
+	if oldVersion != 0 {
+		adopted, adoptErr := adoptForkLegacyVersions(ctx, m, dsn, opts, migrationDriver(dsn, opts), oldVersion)
+		if adoptErr != nil {
+			return captureMigrationFailure(m, adoptErr)
+		}
+		if adopted {
+			oldVersion, _, _ = m.Version()
+		}
+	}
+
 	// Run all pending migrations
 	logger.Infof(ctx, "Running pending migrations...")
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
@@ -240,6 +254,12 @@ func RunMigrationsWithOptions(dsn string, opts MigrationOptions) error {
 	version, dirty, err := m.Version()
 	if err != nil && err != migrate.ErrNilVersion {
 		return captureMigrationFailure(m, fmt.Errorf("failed to get migration version: %w", err))
+	}
+
+	// Fork-only schema is applied after the upstream chain reached its head, so
+	// an upstream release can never collide with a fork migration number.
+	if err := runExtensionMigrations(dsn, opts); err != nil {
+		return captureMigrationFailure(m, err)
 	}
 
 	setMigrationState(version, dirty, "", true)

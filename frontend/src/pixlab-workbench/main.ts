@@ -9,7 +9,10 @@ import 'tdesign-vue-next/dist/tdesign.css'
 import '@/assets/theme/theme.css'
 import '@/assets/theme/tdesign-overrides.less'
 import '@/assets/dropdown-menu.less'
-import '@/components/css/chat-hljs-dark.less'
+// Upstream replaced the dark-only token stylesheet with theme variables
+// (chat-hljs-theme.less) plus the shared chat-markdown.less mixin that botmsg
+// already imports, so the workbench only needs the variables.
+import '@/components/css/chat-hljs-theme.less'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import { installTDesignIconOfflineGuard } from '@/utils/tdesign-icon-offline'
 

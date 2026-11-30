@@ -269,11 +269,17 @@ function savePanelWidths() {
 }
 
 function canOpenSource(item: ReferenceListItem) {
-  return (!props.embeddedMode || !!props.projectCode) && item.kind === 'document' && !!item.knowledgeId && !!item.chunkId
+  if (item.kind !== 'document' || !item.knowledgeId) return false
+  // Standalone WeKnora pages open any document reference. A host-embedded
+  // workbench resolves the source through the restricted project API, which is
+  // scoped to the bound knowledge base and addresses a single chunk, so it
+  // also needs a project binding and a chunk id.
+  if (!props.embeddedMode) return true
+  return !!props.projectCode && !!item.chunkId
 }
 
 function openItemSource(item: ReferenceListItem) {
-  if (!drawer || !item.knowledgeId || !item.chunkId) return
+  if (!drawer || !item.knowledgeId) return
   drawer.openSource({
     chunkId: item.sourceChunkId || item.chunkId,
     knowledgeId: item.knowledgeId,
@@ -289,7 +295,7 @@ function backToList() {
 }
 
 function onSourceUnavailable() {
-  // No original file to show (manual entry, FAQ, deleted file): fall back
+  // No original document to show (FAQ or unsupported source): fall back
   // to the list with the cited card highlighted.
   backToList()
 }
@@ -457,9 +463,10 @@ watch(visible, (open) => {
 </script>
 
 <style scoped lang="less">
+// Both stop at a docked assistant panel.
 .chat-references-panel__backdrop {
   position: fixed;
-  inset: 0;
+  inset: 0 var(--assistant-dock-width, 0px) 0 0;
   background: rgba(0, 0, 0, 0.28);
   z-index: 1200;
 }
@@ -467,7 +474,7 @@ watch(visible, (open) => {
 .chat-references-panel {
   position: fixed;
   top: 0;
-  right: 0;
+  right: var(--assistant-dock-width, 0px);
   bottom: 0;
   width: min(420px, 100vw);
   z-index: 1201;

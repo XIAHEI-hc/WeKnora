@@ -52,7 +52,7 @@
           />
           <div v-if="session.role === 'user'" class="message-row">
             <EmbedUserMessage
-              :content="String(session.content || '')"
+              :content="stripHostContextFromQuery(String(session.content || ''))"
               :mentioned_items="asUnknownArray(session.mentioned_items)"
               :images="asEmbedImages(session.images)"
               :attachments="asEmbedAttachments(session.attachments)"
@@ -100,6 +100,14 @@
     </transition>
 
     <div class="embed-chat__input">
+      <PendingPromptDock
+        embedded-mode
+        :embed-channel-id="channelId"
+        :embed-token="token"
+        :embed-session-id="sessionId"
+        :embed-session-sig="sessionSig"
+        :embed-visitor-id="visitorId"
+      />
       <EmbedInputField
         :isReplying="isReplying"
         :show-web-search-toggle="showWebSearchToggle"
@@ -128,12 +136,16 @@ import EmbedInputField from '@/components/EmbedInputField.vue'
 import EmbedBotMessage from '@/views/embed/EmbedBotMessage.vue'
 import EmbedUserMessage from '@/views/embed/EmbedUserMessage.vue'
 import ChatReferencesDrawer from '@/components/ChatReferencesDrawer.vue'
+import PendingPromptDock from '@/views/chat/components/PendingPromptDock.vue'
+import { providePromptDock } from '@/composables/usePromptDock'
 import { provideChatReferencesDrawer } from '@/composables/useChatReferencesDrawer'
 import { useEmbedChatSession } from '@/composables/useEmbedChatSession'
 import { usePixLabChatSession } from '@/composables/usePixLabChatSession'
+import { isAwaitingInput } from '@/composables/useChatStreamHandler'
 import FollowUpSuggestions from '@/components/chat/FollowUpSuggestions.vue'
 import MessageTimestamp from '@/components/chat/MessageTimestamp.vue'
 import { shouldShowConversationTimestamp } from '@/utils/messageTimestamp'
+import { stripHostContextFromQuery } from '@/utils/embedContext'
 import type { MessageSuggestionItem, MessageSuggestionSet } from '@/api/message-suggestion'
 
 provideChatReferencesDrawer()
@@ -181,6 +193,7 @@ const loadFollowUpSuggestions = async (
   const messageId = String(message.id || message.assistant_message_id || '')
   const targetSessionId = props.sessionId
   if (!props.showSuggestedQuestions || !messageId || !targetSessionId || message.suggestionsDismissed) return
+  if (isAwaitingInput(message)) return
   message.suggestionLoading = true
   try {
     let response = ensure
@@ -305,6 +318,10 @@ const {
   handleStopGeneration,
   setSuggestionAttribution,
 } = chatSession
+// The pending-prompt dock (ask-before-delete style approvals) is provided by
+// the session composable for both transports: the host-bridge session and the
+// ordinary embed session expose the same messages list.
+providePromptDock(messagesList)
 
 const welcomeText = computed(() => props.welcomeMessage?.trim() || '')
 const hasWelcomeText = computed(() => welcomeText.value.length > 0)
@@ -346,11 +363,17 @@ const fetchSuggestedQuestions = async () => {
   }
 }
 
-const onSendMsg = (query: string, imageFiles: File[] = [], attachmentFiles: File[] = []) => {
+const onSendMsg = (
+  query: string,
+  imageFiles: File[] = [],
+  attachmentFiles: File[] = [],
+  onPrepared?: () => void,
+) => {
   void sendMsg(query, {
     webSearchEnabled: webSearchEnabled.value,
     imageFiles,
     attachmentFiles,
+    onPrepared,
   })
 }
 
@@ -564,6 +587,10 @@ watch(
   flex-shrink: 0;
   padding: 8px 16px 16px;
   box-sizing: border-box;
+}
+
+.embed-chat__input :deep(.prompt-dock) {
+  max-width: 800px;
 }
 
 .msg-skeleton-list {

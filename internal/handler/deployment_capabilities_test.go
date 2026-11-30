@@ -90,7 +90,12 @@ func readFrontendDeploymentCapabilityKeys() ([]string, error) {
 
 	var keys []string
 	for _, line := range strings.Split(string(match[1]), "\n") {
-		line = strings.TrimSpace(strings.TrimRight(line, ","))
+		// Normalise before stripping the trailing comma: a Windows checkout
+		// (core.autocrlf=true) leaves a \r after the comma, and trimming the
+		// comma first would leave the quote on the key.
+		line = strings.TrimSpace(line)
+		line = strings.TrimSuffix(line, ",")
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -127,4 +132,15 @@ func TestRemoteSandboxCapabilityIsOffOnLiteDesktop(t *testing.T) {
 
 	none := BuildDeploymentCapabilities("standard", DeploymentFeatureAvailability{})
 	require.Equal(t, "route_not_registered", none.Capabilities["settings.sandbox.remote"].Reason)
+}
+
+func TestBuildDeploymentCapabilitiesUserAllocation(t *testing.T) {
+	off := BuildDeploymentCapabilities("standard", DeploymentFeatureAvailability{Sandbox: true, SandboxRemote: true})
+	require.False(t, off.Capabilities["settings.sandbox.user_allocation"].Supported)
+	require.Equal(t, "deployment_gate_off", off.Capabilities["settings.sandbox.user_allocation"].Reason)
+
+	on := BuildDeploymentCapabilities("standard", DeploymentFeatureAvailability{
+		Sandbox: true, SandboxRemote: true, SandboxUserAllocation: true,
+	})
+	require.True(t, on.Capabilities["settings.sandbox.user_allocation"].Supported)
 }

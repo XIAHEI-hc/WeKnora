@@ -4,6 +4,9 @@
       <ArtifactFileIcon :file-name="displayName" />
       <div class="reference-source__meta-main">
         <h4 class="reference-source__title" :title="displayTitle">{{ displayTitle }}</h4>
+        <p v-if="kbName" class="reference-source__kb" :title="kbName">
+          <t-icon name="folder" size="14px" />{{ kbName }}
+        </p>
         <p v-if="statusText" class="reference-source__status" :class="`is-${status}`">{{ statusText }}</p>
       </div>
       <div ref="toolbarSlot" class="reference-source__toolbar" />
@@ -37,8 +40,8 @@
       class="reference-source__preview"
       :knowledge-id="target.knowledgeId"
       :source-blob="projectCode ? sourceBlob : undefined"
-      :file-type="meta.fileType"
-      :file-name="meta.fileName"
+      :file-type="isManual ? 'md' : meta.fileType"
+      :file-name="meta.fileName || displayName"
       :active="active"
       source-mode
       fill-height
@@ -68,6 +71,7 @@ import DocumentPreview from '@/components/document-preview.vue'
 import ArtifactFileIcon from '@/views/chat/components/ArtifactFileIcon.vue'
 import { getChunkByIdOnly, getKnowledgeDetails } from '@/api/knowledge-base/index'
 import { getDocument, getDocumentPreview, getProjectChunk } from '@/pixlab-workbench/api'
+import { useChatResourcesStore } from '@/stores/chatResources'
 import { isKnownPreviewableFile } from '@/utils/filePreview'
 import type { ReferenceSourceTarget } from '@/utils/referenceSources'
 import {
@@ -96,6 +100,10 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const router = useRouter()
+const chatResources = useChatResourcesStore()
+// Provenance of the cited document: multi-KB (and cross-tenant shared) answers
+// need the source knowledge base visible, not only the document title.
+const kbName = ref('')
 
 type Mode = 'loading' | 'file' | 'web' | 'none'
 type Status = 'idle' | 'locating' | 'found' | 'page' | 'block' | 'ambiguous' | 'stale' | 'missing' | 'partial'
@@ -121,6 +129,10 @@ let shownKnowledgeId = ''
 
 const displayName = computed(() => meta.fileName || props.target.fileName || props.target.title || '')
 const displayTitle = computed(() => props.target.title || meta.title || displayName.value)
+// The preview endpoint streams manual metadata.content as Markdown, even
+// though these entries have file_type="manual" and no physical file path.
+const isManual = computed(() => meta.knowledgeSource === 'manual' ||
+  (meta.knowledgeType || meta.fileType).toLowerCase() === 'manual')
 
 const documentHref = computed(() => {
   if (!props.target.knowledgeBaseId) return ''
@@ -176,6 +188,16 @@ async function loadMeta(version: number) {
   meta.knowledgeType = ''
   meta.title = props.target.title || ''
   sourceHash.value = ''
+  kbName.value = ''
+  // Non-blocking: the shared keyed cache dedupes concurrent lookups and the
+  // same endpoint already serves the KB page this panel's "open document"
+  // button links to, so the user's read access is established either way.
+  if (props.target.knowledgeBaseId) {
+    chatResources
+      .fetchKnowledgeBaseById(props.target.knowledgeBaseId)
+      .then(kb => { if (version === loadVersion) kbName.value = kb?.name || '' })
+      .catch(() => {})
+  }
   try {
     const res: any = props.projectCode
       ? { data: await getDocument(props.projectCode, props.target.knowledgeId) }
@@ -200,6 +222,8 @@ async function loadChunk(version: number) {
   imageContext.value = undefined
   imageDigest.value = undefined
   chunkType.value = props.target.chunkType || ''
+  // Document-only cards have no passage to look up or highlight.
+  if (!props.target.chunkId) return
 
   let loadedCurrent = false
   // Old conversations and agent tool results carry no locators; the chunk
@@ -283,7 +307,8 @@ async function loadChunk(version: number) {
 
 function resolveMode(): Mode {
   const type = (meta.knowledgeType || meta.fileType || '').toLowerCase()
-  if (meta.knowledgeSource === 'manual' || type === 'manual' || type === 'faq' || props.target.chunkType === 'faq') return 'none'
+  if (type === 'faq' || props.target.chunkType === 'faq') return 'none'
+  if (isManual.value) return 'file'
   if (meta.fileName && isKnownPreviewableFile(meta.fileName, meta.fileType)) return 'file'
   if (isWebUrl(meta.knowledgeSource)) return 'web'
   return 'none'
@@ -326,7 +351,7 @@ async function load() {
     return
   }
   // A summary speaks for the whole document: open it without hunting for a passage.
-  if (next === 'file' && chunkType.value !== 'summary') {
+  if (next === 'file' && props.target.chunkId && chunkType.value !== 'summary') {
     locate.value = buildLocate()
     status.value = locate.value.unavailable ? 'stale' : 'locating'
   }
@@ -395,6 +420,24 @@ watch(
   white-space: nowrap;
 }
 
+.reference-source__kb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0 0;
+  font-size: var(--app-text-sm);
+  line-height: 1.4;
+  color: var(--td-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  .t-icon {
+    flex-shrink: 0;
+    color: var(--td-text-color-placeholder);
+  }
+}
+
 .reference-source__status {
   margin: 2px 0 0;
   font-size: var(--app-text-sm);
@@ -448,8 +491,8 @@ watch(
 .reference-source__quote {
   margin: 0;
   padding: 10px 12px;
-  border-left: 3px solid var(--app-source-highlight);
-  background: color-mix(in srgb, var(--app-source-highlight) 18%, transparent);
+  border-left: 2px solid var(--app-source-highlight-border);
+  background: var(--app-source-highlight-soft-bg);
   font-size: var(--app-text-md);
   line-height: 1.6;
   color: var(--td-text-color-primary);
