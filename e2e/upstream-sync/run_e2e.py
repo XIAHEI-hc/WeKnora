@@ -239,6 +239,35 @@ def sse_text(raw):
     return "\n".join(out)
 
 
+def upload_document(cookie, csrf, project_code, name, content):
+    """Multipart upload through the restricted project API."""
+    boundary = "----weknora-e2e-boundary"
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+        f"Content-Type: text/markdown\r\n\r\n{content}\r\n",
+        f'--{boundary}\r\nContent-Disposition: form-data; name="fileName"\r\n\r\n{name}\r\n',
+        f"--{boundary}--\r\n",
+    ]
+    body = "".join(parts).encode()
+    req = urllib.request.Request(
+        APP + f"/api/v1/pixlab-workbench/projects/{project_code}/documents",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Origin": ORIGIN,
+            "Cookie": cookie,
+            "X-CSRF-Token": csrf,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            return response.status, json_body(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json_body(exc.read())
+
+
 def main():
     if not wait_for(APP):
         check("app is healthy", False, APP + "/health")
@@ -335,6 +364,31 @@ def main():
                              cookie=cookie, headers={"Origin": ORIGIN})
     check("pixlab: restricted document list", status == 200, f"{status}")
 
+    # Wiki and graph surfaces are project-scoped; an empty knowledge base may
+    # answer 409 for the graph, which is a legitimate "not enabled" state.
+    status, _, _ = request("GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/wiki/pages",
+                           cookie=cookie, headers={"Origin": ORIGIN})
+    check("pixlab: wiki pages scoped", status == 200, str(status))
+    status, _, _ = request("GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/wiki/stats",
+                           cookie=cookie, headers={"Origin": ORIGIN})
+    check("pixlab: wiki stats scoped", status == 200, str(status))
+    status, _, _ = request("GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/wiki/graph",
+                           cookie=cookie, headers={"Origin": ORIGIN})
+    check("pixlab: wiki graph scoped", status in (200, 409), str(status))
+
+    upload_status, upload_body = upload_document(
+        cookie, csrf, PIXLAB_PROJECT, "e2e-upload.md",
+        "# Uploaded through the host bridge\n\nThis file proves the restricted upload path.\n")
+    check("pixlab: document upload accepted", upload_status in (200, 201),
+          f"{upload_status} {json.dumps(upload_body)[:200]}")
+
+    status, _, raw = request("GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/documents",
+                             cookie=cookie, headers={"Origin": ORIGIN})
+    documents = unwrap(json_body(raw)).get("documents") or []
+    check("pixlab: uploaded document listed",
+          any((doc.get("file_name") or "").startswith("e2e-upload") for doc in documents),
+          f"count={len(documents)}")
+
     status, _, raw = request(
         "POST", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/sessions",
         {"title": "CIS session"}, cookie=cookie, headers={"Origin": ORIGIN, "X-CSRF-Token": csrf})
@@ -354,6 +408,15 @@ def main():
     check("pixlab: streaming answer reaches the QA pipeline",
           status == 200 and '"done":true' in stream and "agent_query" in stream,
           f"{status} {stream[:200]}")
+
+    status, _, raw = request(
+        "GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/sessions/{session_id}/messages",
+        cookie=cookie, headers={"Origin": ORIGIN})
+    history = unwrap(json_body(raw))
+    if isinstance(history, dict):
+        history = history.get("list") or history.get("messages") or history.get("items") or []
+    check("pixlab: session history scoped", status == 200 and len(history) >= 1,
+          f"{status} count={len(history)}")
 
     # CSRF is mandatory for writes.
     status, _, _ = request(
@@ -399,6 +462,10 @@ def main():
     status, _, _ = request("GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/context",
                            cookie=cookie_m, headers={"Origin": ORIGIN})
     check("memorylab: cross-platform project rejected", status in (401, 403, 404), str(status))
+
+    status, _, _ = request("GET", APP + f"/api/v1/pixlab-workbench/projects/{MEMORYLAB_PROJECT}/wiki/pages",
+                           cookie=cookie_m, headers={"Origin": ORIGIN})
+    check("memorylab: wiki pages scoped", status == 200, str(status))
 
     status, _, raw = request(
         "POST", APP + f"/api/v1/pixlab-workbench/projects/{MEMORYLAB_PROJECT}/sessions",

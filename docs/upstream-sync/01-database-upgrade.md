@@ -131,7 +131,8 @@ docker run --rm --network <compose网络> -v $PWD/migrations:/migrations \
 
 ## 6. 演练结论（本次实测）
 
-在 `paradedb/paradedb:v0.22.6-pg17` 与 `v0.25.11-pg17` 上分别跑过：
+在 `paradedb/paradedb:v0.22.6-pg17` 与部署同款 `v0.25.11-pg17`（pg_search 0.25.11 /
+vector 0.8.4）上分别跑过，两套镜像均 7/7 通过：
 
 | 场景 | 结果 |
 |---|---|

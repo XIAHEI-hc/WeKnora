@@ -17,13 +17,14 @@
 | 前端类型检查 | `npm run type-check` | 通过 |
 | 前端主 bundle | `npm run build:main` | 通过（1m9s） |
 | 工作台 bundle | `npm run build:workbench` | 通过（1m2s） |
-| 三模式 E2E | `python e2e/upstream-sync/run_e2e.py` | **35/35 通过** |
+| 三模式 E2E | `python e2e/upstream-sync/run_e2e.py` | **42/42 通过** |
 | 容器内迁移 | E2E app 容器启动日志 | `0 → 137`，扩展链 `0 → 1` |
 
 ## 2. 迁移演练明细
 
-环境：`paradedb/paradedb:v0.22.6-pg17`（本地可用版本）与 `v0.25.11-pg17`（部署版本，
-已拉取）。演练用的是一套独立 compose（`e2e/upstream-sync`），不复用生产卷。
+环境：部署同款 `paradedb/paradedb:v0.25.11-pg17`（pg_search 0.25.11 / vector 0.8.4），
+另在 `v0.22.6-pg17` 上复跑一遍。两套镜像都是独立 compose（`e2e/upstream-sync`）的
+一次性数据库，不复用生产卷。`TestPostgres*` 共 7 个用例在两套镜像上均通过。
 
 | 用例 | 断言 |
 |---|---|
@@ -48,13 +49,16 @@
 ### 3.2 PixLab 模式
 
 - ticket → 会话（Cookie + CSRF）→ 项目 context → 受限文档列表
-- 创建会话 → 提问 → SSE 到达 QA 流水线并终止
+- 受限 Wiki 页面 / 统计 / 图谱接口按项目作用域返回
+- 通过受限接口上传 Markdown 文档，上传后出现在文档列表
+- 创建会话 → 提问 → SSE 到达 QA 流水线并终止；会话历史可读且带项目作用域
 - 无 CSRF 写入被拒；异源 Origin 被拒；跨项目、跨用户访问被拒
 - 宿主撤销成员关系后下一次请求被拒
 
 ### 3.3 MemoryLab 模式
 
 - 独立密钥/请求头完成同样握手；项目 context 指向独立知识库
+- 受限 Wiki 接口按 MemoryLab 项目作用域返回
 - 用 MemoryLab 会话访问 PixLab 项目被拒
 - 用 MemoryLab ticket 兑换 PixLab 项目被拒（跨平台 ticket）
 - 创建会话 → 提问 → SSE 到达 QA 流水线并终止
@@ -82,10 +86,7 @@
    `unsupported chat model source: openai`。因此 E2E 断言到“SSE 到达 QA 流水线并
    正常终止”，回答文本由 `internal/handler/session`、`internal/application/service`
    的单测（含 fake LLM）覆盖。生产环境使用真实模型目录时不受此限制。
-2. **ParadeDB 版本**：本地先用 `v0.22.6-pg17` 演练（镜像可用性），
-   `v0.25.11-pg17` 已拉取；迁移 000115 的扩展升级分支在 0.22 镜像上为 no-op，
-   需在 0.25.11 上再跑一次 `TestPostgresForkLegacyUpgrade...` 作为发布前检查。
-3. **前端视觉回归**：本次只做构建与类型检查，未做像素级对比；工作台页面以
+2. **前端视觉回归**：本次只做构建与类型检查，未做像素级对比；工作台页面以
    nginx 返回 HTML + 同源 API 代理验证。
 
 ## 6. 复现方式
