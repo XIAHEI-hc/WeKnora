@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/access"
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/alicebob/miniredis/v2"
@@ -22,8 +24,11 @@ import (
 )
 
 type pixLabWorkbenchRepoStub struct {
-	binding *types.PixLabProjectBinding
-	err     error
+	binding     *types.PixLabProjectBinding
+	err         error
+	public      map[string]*types.PixLabPublicSourceBinding
+	lineages    map[string]*types.AnswerSourceLineage
+	upsertCalls int
 }
 
 func (r *pixLabWorkbenchRepoStub) GetProjectBinding(
@@ -40,20 +45,101 @@ func (r *pixLabWorkbenchRepoStub) GetProjectBinding(
 	return &copy, nil
 }
 
+func (r *pixLabWorkbenchRepoStub) GetPublicSourceBinding(
+	_ context.Context, sourceRef string,
+) (*types.PixLabPublicSourceBinding, error) {
+	binding := r.public[sourceRef]
+	if binding == nil {
+		return nil, repository.ErrPixLabPublicSourceBindingNotFound
+	}
+	copy := *binding
+	return &copy, nil
+}
+
+func (r *pixLabWorkbenchRepoStub) UpsertAnswerSourceLineage(
+	_ context.Context, lineage *types.AnswerSourceLineage,
+) error {
+	r.upsertCalls++
+	if r.lineages == nil {
+		r.lineages = map[string]*types.AnswerSourceLineage{}
+	}
+	copy := *lineage
+	r.lineages[lineage.MessageID] = &copy
+	return nil
+}
+
+func (r *pixLabWorkbenchRepoStub) GetAnswerSourceLineageByMessageID(
+	_ context.Context, messageID string,
+) (*types.AnswerSourceLineage, error) {
+	lineage := r.lineages[messageID]
+	if lineage == nil {
+		return nil, errTestLineageNotFound
+	}
+	copy := *lineage
+	return &copy, nil
+}
+
+func (r *pixLabWorkbenchRepoStub) ListAnswerSourceLineageBySessionIDs(
+	_ context.Context, sessionIDs []string,
+) ([]*types.AnswerSourceLineage, error) {
+	wanted := make(map[string]struct{}, len(sessionIDs))
+	for _, id := range sessionIDs {
+		wanted[id] = struct{}{}
+	}
+	rows := make([]*types.AnswerSourceLineage, 0, len(r.lineages))
+	for _, lineage := range r.lineages {
+		if lineage == nil {
+			continue
+		}
+		if _, ok := wanted[lineage.SessionID]; !ok {
+			continue
+		}
+		copy := *lineage
+		rows = append(rows, &copy)
+	}
+	return rows, nil
+}
+
+var errTestLineageNotFound = errors.New("answer source lineage not found")
+
 var errTestBindingNotFound = &PixLabWorkbenchError{
 	Status: http.StatusNotFound, Code: "TEST_NOT_FOUND", Message: "not found",
 }
 
 type pixLabKBServiceStub struct {
 	interfaces.KnowledgeBaseService
-	kb *types.KnowledgeBase
+	kb     *types.KnowledgeBase
+	kbs    map[string]*types.KnowledgeBase
+	counts map[string]int64
 }
 
 func (s *pixLabKBServiceStub) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
-	if s.kb == nil || s.kb.ID != id {
+	return s.get(id)
+}
+
+func (s *pixLabKBServiceStub) GetKnowledgeBaseByIDOnly(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	return s.get(id)
+}
+
+func (s *pixLabKBServiceStub) FillKnowledgeBaseCounts(_ context.Context, kb *types.KnowledgeBase) error {
+	if kb == nil {
+		return nil
+	}
+	if s.counts != nil {
+		kb.KnowledgeCount = s.counts[kb.ID]
+	}
+	return nil
+}
+
+func (s *pixLabKBServiceStub) get(id string) (*types.KnowledgeBase, error) {
+	kb := s.kb
+	if s.kbs != nil {
+		kb = s.kbs[id]
+	}
+	if kb == nil || kb.ID != id {
 		return nil, errTestBindingNotFound
 	}
-	copy := *s.kb
+	copy := *kb
 	return &copy, nil
 }
 
@@ -147,7 +233,7 @@ func TestPixLabWorkbenchSessionScopesProjectCSRFAndBinding(t *testing.T) {
 			PublicOrigin: "http://127.0.0.1:5173", SessionTTL: time.Hour, RequestTimeout: time.Second,
 		},
 		&pixLabWorkbenchRepoStub{binding: binding}, redisClient,
-		&pixLabKBServiceStub{kb: &types.KnowledgeBase{ID: "kb-p", TenantID: 10000}},
+		&pixLabKBServiceStub{kb: &types.KnowledgeBase{ID: "kb-p", TenantID: 10000}}, nil,
 		&pixLabTenantRepoStub{tenant: &types.Tenant{ID: 10000}},
 		&pixLabKnowledgeServiceStub{}, principalClient,
 	)
@@ -158,7 +244,7 @@ func TestPixLabWorkbenchSessionScopesProjectCSRFAndBinding(t *testing.T) {
 	require.NotEmpty(t, csrfToken)
 	require.NotContains(t, mini.Keys()[0], sessionToken, "raw session token must not be used as the Redis key")
 
-	session, resolved, scoped, err := service.Authenticate(
+	session, resolved, _, scoped, err := service.Authenticate(
 		context.Background(), sessionToken, "PROJECT_P", csrfToken, true,
 	)
 	require.NoError(t, err)
@@ -197,26 +283,26 @@ func TestPixLabWorkbenchSessionScopesProjectCSRFAndBinding(t *testing.T) {
 	require.GreaterOrEqual(t, remainingAfter, remainingBefore-time.Second)
 	require.LessOrEqual(t, resumedTTL, remainingBefore)
 	require.GreaterOrEqual(t, resumedTTL, remainingBefore-time.Second)
-	_, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	_, _, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
 	assertWorkbenchError(t, err, http.StatusForbidden, "CSRF_FAILED")
-	_, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", resumedCSRF, true)
+	_, _, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", resumedCSRF, true)
 	require.NoError(t, err)
 	csrfToken = resumedCSRF
 
-	_, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_OTHER", csrfToken, true)
+	_, _, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_OTHER", csrfToken, true)
 	assertWorkbenchError(t, err, http.StatusNotFound, "SESSION_SCOPE_MISMATCH")
-	_, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", "wrong", true)
+	_, _, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", "wrong", true)
 	assertWorkbenchError(t, err, http.StatusForbidden, "CSRF_FAILED")
 
 	principalClient.principal.Capabilities = nil
-	_, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	_, _, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
 	assertWorkbenchError(t, err, http.StatusForbidden, "PROJECT_FORBIDDEN")
 	principalClient.principal.Capabilities = []string{
 		types.PixLabCapabilityRead, types.PixLabCapabilityUpload, types.PixLabCapabilityChat,
 	}
 
 	binding.Revision = 4
-	_, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	_, _, _, _, err = service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
 	assertWorkbenchError(t, err, http.StatusConflict, "BINDING_CHANGED")
 
 	err = service.DeleteAuthenticatedSession(context.Background(), sessionToken, "wrong")
@@ -249,7 +335,7 @@ func TestMemoryLabWorkbenchUsesIndependentBridgeAndUserNamespace(t *testing.T) {
 			PublicOrigin: "http://127.0.0.1:5173", SessionTTL: time.Hour, RequestTimeout: time.Second,
 		},
 		&pixLabWorkbenchRepoStub{binding: binding}, redisClient,
-		&pixLabKBServiceStub{kb: &types.KnowledgeBase{ID: "kb-memorylab", TenantID: 10000}},
+		&pixLabKBServiceStub{kb: &types.KnowledgeBase{ID: "kb-memorylab", TenantID: 10000}}, nil,
 		&pixLabTenantRepoStub{tenant: &types.Tenant{ID: 10000}},
 		&pixLabKnowledgeServiceStub{}, pixLabClient,
 	)
@@ -269,7 +355,7 @@ func TestMemoryLabWorkbenchUsesIndependentBridgeAndUserNamespace(t *testing.T) {
 	require.Equal(t, 0, pixLabClient.redeemCalls)
 	require.Equal(t, 1, memoryLabClient.redeemCalls)
 
-	session, _, scoped, err := service.Authenticate(
+	session, _, _, scoped, err := service.Authenticate(
 		context.Background(), sessionToken, "MEMORYLAB_MRA", csrfToken, true,
 	)
 	require.NoError(t, err)
@@ -353,7 +439,7 @@ func newWorkbenchGrantFixture(
 			PublicOrigin: "http://127.0.0.1:5173", SessionTTL: time.Hour, RequestTimeout: time.Second,
 		},
 		&pixLabWorkbenchRepoStub{binding: binding}, redisClient,
-		&pixLabKBServiceStub{kb: kb},
+		&pixLabKBServiceStub{kb: kb}, nil,
 		&pixLabTenantRepoStub{tenant: &types.Tenant{ID: 10000}},
 		&pixLabKnowledgeServiceStub{}, principalClient,
 	)
@@ -367,7 +453,7 @@ func TestPixLabWorkbenchWriteGrantCoversTheBoundKnowledgeBaseOnly(t *testing.T) 
 	})
 	sessionToken, csrfToken, _, _, err := service.ExchangeTicket(context.Background(), "ticket", "PROJECT_P")
 	require.NoError(t, err)
-	_, _, scoped, err := service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	_, _, _, scoped, err := service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
 	require.NoError(t, err)
 
 	// The service layer (in-place update, reparse) requires this grant; without it
@@ -387,7 +473,7 @@ func TestPixLabWorkbenchReadOnlyPrincipalGetsNoWriteGrant(t *testing.T) {
 	})
 	sessionToken, csrfToken, _, _, err := service.ExchangeTicket(context.Background(), "ticket", "PROJECT_P")
 	require.NoError(t, err)
-	_, _, scoped, err := service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	_, _, _, scoped, err := service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
 	require.NoError(t, err)
 
 	require.Equal(t, types.TenantRoleViewer, types.TenantRoleFromContext(scoped))

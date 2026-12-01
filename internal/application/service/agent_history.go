@@ -105,6 +105,7 @@ func LoadAgentHistory(
 		replay       = newHistoryReplay(estimator, 0, retainRetrievalHistory)
 	)
 	replay.locale = types.LanguageFromContextOrDefault(ctx)
+	excluded := types.ExcludedHistoryMessageIDsFromContext(ctx)
 	for len(rows) < agentHistoryMaxRows {
 		page, err := messageRepo.ListMessagesBySessionBeforeCursor(
 			ctx, sessionID, before, beforeID, agentHistoryPageSize,
@@ -122,6 +123,16 @@ func LoadAgentHistory(
 			replay.budget = tokenBudget - used
 		}
 		for _, msg := range page {
+			if _, redacted := excluded[msg.ID]; redacted {
+				// The answer depended on sources the caller can no longer read:
+				// replay a neutral marker instead of its text, tool history and
+				// citations (G1 §6.2).
+				sanitized := *msg
+				sanitized.Content = types.RedactedHistoryMarker
+				sanitized.KnowledgeReferences = nil
+				sanitized.AgentSteps = nil
+				msg = &sanitized
+			}
 			rows = append(rows, replay.track(msg))
 		}
 		reachedStart = len(page) < agentHistoryPageSize

@@ -108,8 +108,8 @@ func TestSQLiteForkLegacyUpgradeReplaysConsumedUpstreamMigrations(t *testing.T) 
 	require.Equal(t, "pixlab:user-1", userID)
 	require.Equal(t, "WK-E2E-20261005", sessionProject)
 
-	require.Equal(t, 1, extensionMigrationVersion(t, dbPath),
-		"the existing fork schema is recorded as extension migration 1 instead of being recreated")
+	require.Equal(t, 2, extensionMigrationVersion(t, dbPath),
+		"the existing fork schema is recorded as extension migration 1 and 000002 is applied on top")
 }
 
 // TestSQLiteUpstreamDatabaseOnForkVersionIsNotRewound guards the other side of
@@ -140,7 +140,8 @@ func TestSQLiteUpstreamDatabaseOnForkVersionIsNotRewound(t *testing.T) {
 	// The extension chain still creates the fork objects for this deployment.
 	require.True(t, sqliteTableExists(t, db, "pixlab_project_bindings"))
 	require.True(t, sqliteColumnExists(t, db, "sessions", "pixlab_project_code"))
-	require.Equal(t, 1, extensionMigrationVersion(t, dbPath))
+	require.True(t, sqliteTableExists(t, db, "pixlab_public_source_bindings"))
+	require.Equal(t, 2, extensionMigrationVersion(t, dbPath))
 }
 
 // TestExtensionMigrationChainIsIndependent documents the contract the fork
@@ -153,13 +154,14 @@ func TestExtensionMigrationChainIsIndependent(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "fresh-ext.db")
 	require.NoError(t, RunMigrationsWithOptions("sqlite3://unused", MigrationOptions{SQLiteDBPath: dbPath}))
 	first := extensionMigrationVersion(t, dbPath)
-	require.Equal(t, 1, first)
+	require.Equal(t, 2, first)
 
 	require.NoError(t, RunMigrationsWithOptions("sqlite3://unused", MigrationOptions{SQLiteDBPath: dbPath}))
 	require.Equal(t, first, extensionMigrationVersion(t, dbPath))
 
-	// Rewinding the extension chain drops fork objects and leaves the upstream
-	// schema alone, which is the documented rollback path.
+	// Rewinding the extension chain drops fork objects (both 000002
+	// knowledge-space tables and the 000001 workbench objects) and leaves the
+	// upstream schema alone, which is the documented rollback path.
 	db, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -169,7 +171,10 @@ func TestExtensionMigrationChainIsIndependent(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _, _ = ext.Close() }()
 
+	// Down() rolls the whole extension chain back: 000002 first, then 000001.
 	require.NoError(t, ext.Down())
+	require.False(t, sqliteTableExists(t, db, "pixlab_public_source_bindings"))
+	require.False(t, sqliteTableExists(t, db, "answer_source_lineage"))
 	require.False(t, sqliteTableExists(t, db, "pixlab_project_bindings"))
 	require.False(t, sqliteColumnExists(t, db, "sessions", "pixlab_project_code"))
 	var mainVersion int

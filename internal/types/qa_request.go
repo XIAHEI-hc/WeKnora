@@ -168,27 +168,41 @@ func NormalizePageView(view string) string {
 // replacing the previous 14-parameter method signatures.
 // EventBus is passed separately to avoid circular dependency with the event package.
 type QARequest struct {
-	Session             *Session           // The conversation session
-	Query               string             // User query text
-	AssistantMessageID  string             // Pre-created assistant message ID
-	SummaryModelID      string             // Optional model override; empty = use agent/KB default
-	ReasoningEffort     string             // Optional per-request override; empty = use agent default
-	CustomAgent         *CustomAgent       // Optional custom agent for config override
-	SharedAgentReadOnly bool               // True only when access came from an agent share; source-workspace writes are forbidden
-	KnowledgeBaseIDs    []string           // Knowledge base IDs to search (from request + @mentions)
-	KnowledgeIDs        []string           // Specific knowledge (file) IDs to search
-	TagScopes           []TagScope         // Tag-constrained KB scopes from @mentions
-	MCPServiceIDs       []string           // Per-request MCP service IDs from @mentions
-	SkillNames          []string           // Per-request skill names from @mentions
-	ImageURLs           []string           // Image URLs for multimodal input
-	ImageDescription    string             // VLM-generated image description (fallback for non-vision models)
-	UserMessageID       string             // Created user message ID
-	LocalBrowserEnabled bool               // Explicit browser source preference for this request
-	WebSearchEnabled    bool               // Whether web search is enabled for this request
-	QuotedContext       string             // Quoted message content from IM quote-reply (appended at LLM prompt stage, not used for retrieval)
-	Attachments         MessageAttachments // File attachments (processed and ready for prompt injection)
-	QuestionOrigin      *QuestionOrigin    // Source of a picked suggested question; a retrieval hint only
-	PageContext         *PageContext       // Page the user has open; a hint inside the resolved scope only
+	Session             *Session     // The conversation session
+	Query               string       // User query text
+	AssistantMessageID  string       // Pre-created assistant message ID
+	SummaryModelID      string       // Optional model override; empty = use agent/KB default
+	ReasoningEffort     string       // Optional per-request override; empty = use agent default
+	CustomAgent         *CustomAgent // Optional custom agent for config override
+	SharedAgentReadOnly bool         // True only when access came from an agent share; source-workspace writes are forbidden
+	// KnowledgeBaseIDs is the resolved retrieval scope of this turn.
+	KnowledgeBaseIDs []string // Knowledge base IDs to search (from request + @mentions)
+	// AllowedKnowledgeBaseIDs, when set, is an absolute upper bound on the
+	// knowledge bases this turn may retrieve from after every resolution step
+	// (explicit mentions, agent KB selection, tool searches). The resolved set
+	// is intersected with it; an empty intersection means this turn retrieves
+	// from nothing instead of falling back to a default workspace scope.
+	// The host-bridge workbench sets it from the current PROJECT + PUBLIC
+	// knowledge scope (G1 §6.2).
+	AllowedKnowledgeBaseIDs []string
+	// ExcludedHistoryMessageIDs are previously persisted assistant messages
+	// whose knowledge sources are no longer readable. Their content is replaced
+	// by a neutral marker when conversation history is loaded, so withdrawn
+	// answers never reach the model (G1 §6.2).
+	ExcludedHistoryMessageIDs []string
+	KnowledgeIDs              []string           // Specific knowledge (file) IDs to search
+	TagScopes                 []TagScope         // Tag-constrained KB scopes from @mentions
+	MCPServiceIDs             []string           // Per-request MCP service IDs from @mentions
+	SkillNames                []string           // Per-request skill names from @mentions
+	ImageURLs                 []string           // Image URLs for multimodal input
+	ImageDescription          string             // VLM-generated image description (fallback for non-vision models)
+	UserMessageID             string             // Created user message ID
+	LocalBrowserEnabled       bool               // Explicit browser source preference for this request
+	WebSearchEnabled          bool               // Whether web search is enabled for this request
+	QuotedContext             string             // Quoted message content from IM quote-reply (appended at LLM prompt stage, not used for retrieval)
+	Attachments               MessageAttachments // File attachments (processed and ready for prompt injection)
+	QuestionOrigin            *QuestionOrigin    // Source of a picked suggested question; a retrieval hint only
+	PageContext               *PageContext       // Page the user has open; a hint inside the resolved scope only
 	// AssistantAccess is the access level the user picked for the WeKnora
 	// assistant; the workspace ceiling still caps it. Ignored by other agents.
 	AssistantAccess AssistantAccessLevel

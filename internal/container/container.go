@@ -201,6 +201,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewEmbedChannelRepository))
 	must(container.Provide(repository.NewMCPEndpointRepository))
 	must(container.Provide(repository.NewPixLabWorkbenchRepository))
+	// Fork provisioning backchannel storage: project + public-source bindings.
+	must(container.Provide(repository.NewPixLabPublicSourceRepository))
 	must(container.Provide(repository.NewTenantDisabledSharedAgentRepository))
 	must(container.Provide(repository.NewUserResourceFavoriteRepository))
 	must(container.Provide(service.NewWebSearchStateService))
@@ -327,6 +329,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewEmbedChannelService))
 	must(container.Provide(service.NewMCPEndpointService))
 	must(container.Provide(service.NewPixLabWorkbenchService))
+	must(container.Provide(service.NewPixLabPublicSourceService))
 	must(container.Provide(mcpserver.NewServer))
 
 	// Web search service (needed by AgentService)
@@ -815,6 +818,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(handler.NewMCPEndpointHandler))
 	must(container.Provide(handler.NewWeKnoraCloudHandler))
 	must(container.Provide(handler.NewPixLabWorkbenchHandlerWithDependencies))
+	must(container.Provide(handler.NewPixLabPublicSourceHandler))
 	logger.Debugf(ctx, "[Container] HTTP handlers registered")
 
 	// Wire the chat package's local image resolver so multimodal chat can read

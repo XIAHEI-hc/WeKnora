@@ -106,6 +106,11 @@ type qaRequestContext struct {
 	reqAgentEnabled bool
 	reqAgentID      string
 
+	// Host-bridge knowledge-space limits: the absolute allowed knowledge-base
+	// set of the turn and the withdrawn answer ids history loading must hide.
+	allowedKnowledgeBaseIDs   []string
+	excludedHistoryMessageIDs []string
+
 	// skipSSE is set for server-started follow-up runs (steer backlog after
 	// the previous turn exits). Events still land in StreamManager so the
 	// client can attach via continue-stream; nothing is written to gin.
@@ -163,6 +168,10 @@ func (rc *qaRequestContext) buildQARequest() *types.QARequest {
 		PageContext:         rc.pageContext,
 		AssistantAccess:     rc.assistantAccess,
 		TurnLeaseHeld:       rc.turnLeaseHeld,
+		// Host-bridge knowledge-space limits. AllowedKnowledgeBaseIDs is a
+		// server-side cap; an empty (but non-nil) set means no retrieval.
+		AllowedKnowledgeBaseIDs:   rc.allowedKnowledgeBaseIDs,
+		ExcludedHistoryMessageIDs: rc.excludedHistoryMessageIDs,
 		// Only a caller that can answer the prompt later may leave the run
 		// suspended; an API-key caller would get a turn with no answer.
 		Suspendable: interactive,
@@ -540,9 +549,35 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 		reqAgentEnabled:       request.AgentEnabled,
 		reqAgentID:            request.AgentID,
 		resourceRewriter:      resourceRewriter,
+
+		allowedKnowledgeBaseIDs:   normalizeBridgeIDList(request.AllowedKnowledgeBaseIDs),
+		excludedHistoryMessageIDs: normalizeBridgeIDList(request.ExcludedHistoryMessageIDs),
 	}
 
 	return reqCtx, &request, nil
+}
+
+// normalizeBridgeIDList trims and de-duplicates a server-set host-bridge ID
+// list while preserving the nil/empty distinction: nil means "no restriction",
+// an empty non-nil slice means "nothing allowed".
+func normalizeBridgeIDList(ids []string) []string {
+	if ids == nil {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func decodeAndValidateAttachmentUploads(
@@ -2291,6 +2326,15 @@ func (h *Handler) completeAssistantMessage(
 		return err
 	}
 	h.ackBackgroundNotices(ctx, assistantMessage)
+	// Host-bridge adapters record answer source lineage here: this is the only
+	// persistence point of a finished turn and it has the final
+	// KnowledgeReferences for both the quick and the agent pipeline.
+	if hook := types.AnswerCompletionHookFromContext(ctx); hook != nil {
+		hookCtx := context.WithoutCancel(ctx)
+		if err := hook(hookCtx, assistantMessage); err != nil {
+			logger.Warnf(ctx, "answer completion hook failed for message %s: %v", assistantMessage.ID, err)
+		}
+	}
 
 	// Asynchronously index the Q&A pair into the chat history knowledge base for vector search.
 	// Use WithoutCancel so the goroutine survives after the HTTP request context is done.

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -15,6 +16,17 @@ const (
 	// allows replacing one's own documents, so "may add a file" never implies
 	// "may overwrite a colleague's document".
 	PixLabCapabilityDocumentUpdate = "document:update"
+
+	// PixLabFeaturePublicProjectKnowledge is the capability-negotiation feature
+	// that opts a project into PROJECT + PUBLIC joint retrieval. Without it the
+	// workbench keeps the legacy single-private-KB behaviour even if the host
+	// sends public sources (G1 §1 / §7.1).
+	PixLabFeaturePublicProjectKnowledge = "public_project_knowledge"
+
+	// Workbench source kinds. They label scope sources, citations and lineage
+	// dependencies; the wire values are frozen by G1 §6.
+	PixLabSourceKindProject = "PROJECT"
+	PixLabSourceKindPublic  = "PUBLIC"
 )
 
 // Workbench document metadata keys.
@@ -109,6 +121,28 @@ type PixLabProjectBinding struct {
 
 func (PixLabProjectBinding) TableName() string { return "pixlab_project_bindings" }
 
+// PixLabPublicSourceRef is one public source the host currently grants to the
+// project, as reported by the principal-validate response (G1 §4.4). WeKnora
+// re-reads the physical binding server-side; the ref is the only identifier the
+// browser and the host ever share.
+type PixLabPublicSourceRef struct {
+	SourceRef string `json:"source_ref"`
+	Label     string `json:"label,omitempty"`
+	Revision  int    `json:"revision,omitempty"`
+}
+
+// PixLabUnavailablePublicSource is a source the project still holds a grant for
+// but that the host itself cannot offer right now (archived, failed
+// provisioning, still provisioning, mapping missing). It is reported separately
+// from PublicSourceRefs so an older WeKnora build that predates this field keeps
+// its exact previous behavior: it never tries to read a source it was not
+// offered, and no unavailable source can enter retrieval.
+type PixLabUnavailablePublicSource struct {
+	SourceRef string `json:"source_ref"`
+	Label     string `json:"label,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 // PixLabPrincipal is the authorization snapshot issued and continuously
 // revalidated by PixLab. It deliberately contains no WeKnora resource IDs.
 type PixLabPrincipal struct {
@@ -121,6 +155,103 @@ type PixLabPrincipal struct {
 	PermissionVersion int      `json:"permission_version"`
 	BindingRevision   int      `json:"binding_revision"`
 	Capabilities      []string `json:"capabilities"`
+
+	// Knowledge-space capability negotiation (G1 §1, §4.4). ScopeRevision is
+	// the host's project scope version; PublicSourceRefs are the public source
+	// refs currently granted to the project; Features is the negotiated
+	// feature list. OrganizationID and Host identify the public-source
+	// namespace. A host that predates this capability simply omits them.
+	ScopeRevision    int      `json:"scope_revision,omitempty"`
+	PublicSourceRefs []string `json:"public_sources,omitempty"`
+	Features         []string `json:"features,omitempty"`
+	OrganizationID   string   `json:"organization_id,omitempty"`
+	Host             string   `json:"host,omitempty"`
+	// UnavailablePublicSources lists granted sources the host cannot offer, so
+	// the workbench can answer from what is readable and still report the real
+	// available range (partial coverage, G1 §6.1).
+	UnavailablePublicSources []PixLabUnavailablePublicSource `json:"unavailable_public_sources,omitempty"`
+}
+
+// UnmarshalJSON accepts both shapes hosts use for public_sources: the frozen
+// object form `[{source_ref,label,revision}]` (G1 §4.4) and the plain string
+// form. Rejecting the object form would make every scope-aware principal fail
+// to decode, which is worse than tolerating an extra shape.
+func (p *PixLabPrincipal) UnmarshalJSON(data []byte) error {
+	type alias PixLabPrincipal
+	decoded := struct {
+		*alias
+		PublicSources            json.RawMessage `json:"public_sources"`
+		UnavailablePublicSources json.RawMessage `json:"unavailable_public_sources"`
+	}{alias: (*alias)(p)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	p.PublicSourceRefs = decodePixLabPublicSourceRefs(decoded.PublicSources)
+	p.UnavailablePublicSources = decodePixLabUnavailablePublicSources(decoded.UnavailablePublicSources)
+	return nil
+}
+
+// decodePixLabUnavailablePublicSources decodes the additive
+// unavailable_public_sources list. Unknown or malformed entries are dropped:
+// they can only widen the reported failure range, never the readable scope.
+func decodePixLabUnavailablePublicSources(
+	raw json.RawMessage,
+) []PixLabUnavailablePublicSource {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var entries []PixLabUnavailablePublicSource
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil
+	}
+	out := make([]PixLabUnavailablePublicSource, 0, len(entries))
+	for _, entry := range entries {
+		entry.SourceRef = strings.TrimSpace(entry.SourceRef)
+		entry.Reason = strings.TrimSpace(entry.Reason)
+		if entry.SourceRef == "" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// decodePixLabPublicSourceRefs extracts source refs from either the object or
+// the string encoding. Malformed payloads yield no refs rather than an error:
+// the principal itself (identity and capabilities) is still usable.
+func decodePixLabPublicSourceRefs(raw json.RawMessage) []string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var refs []string
+	if err := json.Unmarshal(raw, &refs); err == nil {
+		return normalizePixLabSourceRefs(refs)
+	}
+	var objects []PixLabPublicSourceRef
+	if err := json.Unmarshal(raw, &objects); err == nil {
+		refs = make([]string, 0, len(objects))
+		for _, object := range objects {
+			refs = append(refs, object.SourceRef)
+		}
+		return normalizePixLabSourceRefs(refs)
+	}
+	return nil
+}
+
+func normalizePixLabSourceRefs(refs []string) []string {
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			out = append(out, ref)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (p PixLabPrincipal) HasCapability(capability string) bool {
@@ -130,6 +261,21 @@ func (p PixLabPrincipal) HasCapability(capability string) bool {
 		}
 	}
 	return false
+}
+
+// HasFeature reports whether the host negotiated a knowledge-space feature.
+func (p PixLabPrincipal) HasFeature(feature string) bool {
+	for _, current := range p.Features {
+		if current == feature {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsPublicProjectKnowledge is the capability gate for joint retrieval.
+func (p PixLabPrincipal) SupportsPublicProjectKnowledge() bool {
+	return p.HasFeature(PixLabFeaturePublicProjectKnowledge)
 }
 
 // PixLabWorkbenchSession is stored only in Redis. The cookie contains a random

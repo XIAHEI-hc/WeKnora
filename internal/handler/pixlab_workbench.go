@@ -31,7 +31,11 @@ import (
 const (
 	pixLabSessionContextKey                = "PixLabWorkbenchSession"
 	pixLabBindingContextKey                = "PixLabWorkbenchBinding"
+	pixLabScopeContextKey                  = "PixLabWorkbenchScope"
 	pixLabStreamAuthorizationCheckInterval = 2 * time.Second
+	// pixLabRedactedSessionTitle replaces a session title/summary once any of
+	// its answers depends on knowledge the caller may no longer read (G1 搂6.3).
+	pixLabRedactedSessionTitle = "已收起的历史对话"
 )
 
 type PixLabWorkbenchHandler struct {
@@ -45,6 +49,12 @@ type PixLabWorkbenchHandler struct {
 	documents                        *appservice.DocumentReplaceService
 	audit                            interfaces.AuditLogService
 	streamAuthorizationCheckInterval time.Duration
+
+	// Test seams. Production leaves these nil and the session handler is
+	// invoked directly; unit tests capture the forwarded QA request instead of
+	// running the full chat pipeline.
+	knowledgeQAInvoker func(*gin.Context)
+	agentQAInvoker     func(*gin.Context)
 }
 
 func NewPixLabWorkbenchHandler(service *appservice.PixLabWorkbenchService) *PixLabWorkbenchHandler {
@@ -196,7 +206,7 @@ func (h *PixLabWorkbenchHandler) AuthenticateProject() gin.HandlerFunc {
 			return
 		}
 		requireCSRF := c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Method != http.MethodOptions
-		session, binding, scoped, err := h.service.Authenticate(
+		session, binding, scope, scoped, err := h.service.Authenticate(
 			c.Request.Context(), token, c.Param("project_code"), c.GetHeader("X-CSRF-Token"), requireCSRF,
 		)
 		if err != nil {
@@ -206,6 +216,7 @@ func (h *PixLabWorkbenchHandler) AuthenticateProject() gin.HandlerFunc {
 		}
 		c.Set(pixLabSessionContextKey, session)
 		c.Set(pixLabBindingContextKey, binding)
+		c.Set(pixLabScopeContextKey, scope)
 		c.Set(types.TenantIDContextKey.String(), binding.TenantID)
 		c.Set(types.UserIDContextKey.String(), h.service.WorkbenchUserID(session.Principal))
 		c.Request = c.Request.WithContext(scoped)
@@ -218,24 +229,57 @@ func (h *PixLabWorkbenchHandler) Context(c *gin.Context) {
 	if !ok {
 		return
 	}
-	kb, err := h.service.KnowledgeBaseService().GetKnowledgeBaseByID(c.Request.Context(), binding.KnowledgeBaseID)
-	if err != nil {
-		h.fail(c, err)
+	scope, ok := h.workbenchScope(c)
+	if !ok {
 		return
 	}
+	h.service.FillScopeDocumentCounts(c.Request.Context(), scope)
 	projectName := binding.ProjectName
 	if session.Principal.ProjectName != "" {
 		projectName = session.Principal.ProjectName
 	}
+	knowledgeBase := gin.H{"id": binding.KnowledgeBaseID, "name": ""}
+	if privateSource, found := scope.SourceByKnowledgeBaseID(scope.PrivateKBID); found && scope.Ready {
+		knowledgeBase = gin.H{"id": privateSource.KnowledgeBaseID, "name": privateSource.Label}
+	}
+	sources := make([]gin.H, 0, len(scope.Sources))
+	for _, source := range scope.Sources {
+		sources = append(sources, gin.H{
+			"ref":               source.Ref,
+			"kind":              source.Kind,
+			"label":             source.Label,
+			"knowledge_base_id": source.KnowledgeBaseID,
+			"writable":          source.Writable,
+			"document_count":    source.DocumentCount,
+			"status":            source.Status,
+		})
+	}
+	failedSources := make([]gin.H, 0, len(scope.FailedSources))
+	for _, failed := range scope.FailedSources {
+		failedSources = append(failedSources, gin.H{
+			"ref": failed.Ref, "label": failed.Label, "reason": failed.Reason,
+		})
+	}
+	features := scope.Features
+	if features == nil {
+		features = []string{}
+	}
 	h.success(c, http.StatusOK, gin.H{
 		"project_code":   binding.ProjectCode,
 		"project_name":   projectName,
-		"knowledge_base": gin.H{"id": kb.ID, "name": kb.Name},
+		"knowledge_base": knowledgeBase,
 		"agent_id":       binding.AgentID,
 		"capabilities":   session.Principal.Capabilities,
 		"readiness": gin.H{
 			"parser": "ready", "retrieval": "ready", "chat": "ready",
 		},
+		"scope_revision": scope.ScopeRevision,
+		"sources":        sources,
+		"coverage": gin.H{
+			"status":         scope.CoverageStatus(),
+			"failed_sources": failedSources,
+		},
+		"features": features,
 	})
 }
 
@@ -511,13 +555,16 @@ func (h *PixLabWorkbenchHandler) ListDocuments(c *gin.Context) {
 }
 
 func (h *PixLabWorkbenchHandler) GetDocument(c *gin.Context) {
-	session, binding, ok := h.scope(c)
+	session, _, ok := h.scope(c)
 	if !ok {
 		return
 	}
-	document, err := h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), c.Param("document_id"))
-	if err != nil || document == nil || document.KnowledgeBaseID != binding.KnowledgeBaseID {
-		h.fail(c, appserviceError(http.StatusNotFound, "DOCUMENT_NOT_FOUND", "Document was not found", err))
+	scope, ok := h.workbenchScope(c)
+	if !ok {
+		return
+	}
+	document, found := h.scopedReadDocument(c, scope)
+	if !found {
 		return
 	}
 	h.success(c, http.StatusOK, newPixLabDocumentView(document, session.Principal))
@@ -560,18 +607,18 @@ func (h *PixLabWorkbenchHandler) DocumentStatuses(c *gin.Context) {
 }
 
 func (h *PixLabWorkbenchHandler) DocumentStages(c *gin.Context) {
-	_, binding, ok := h.scope(c)
+	scope, ok := h.workbenchScope(c)
 	if !ok {
 		return
 	}
-	document, err := h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), c.Param("document_id"))
-	if err != nil || document == nil || document.KnowledgeBaseID != binding.KnowledgeBaseID {
-		h.fail(c, appserviceError(http.StatusNotFound, "DOCUMENT_NOT_FOUND", "Document was not found", err))
+	document, found := h.scopedReadDocument(c, scope)
+	if !found {
 		return
 	}
 	requestedAttempt := parseBoundedInt(c.Query("attempt"), 0, 0, 1_000_000)
 	latestAttempt, currentAttempt := 0, 0
 	rows := []types.KnowledgeProcessingSpan{}
+	var err error
 	if h.spanRepo != nil {
 		latestAttempt, err = h.spanRepo.LatestAttempt(c.Request.Context(), document.ID)
 		if err != nil {
@@ -608,16 +655,16 @@ func (h *PixLabWorkbenchHandler) DocumentStages(c *gin.Context) {
 }
 
 func (h *PixLabWorkbenchHandler) PreviewDocument(c *gin.Context) {
-	_, binding, ok := h.scope(c)
+	scope, ok := h.workbenchScope(c)
 	if !ok {
 		return
 	}
-	document, err := h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), c.Param("document_id"))
-	if err != nil || document == nil || document.KnowledgeBaseID != binding.KnowledgeBaseID {
-		h.fail(c, appserviceError(http.StatusNotFound, "DOCUMENT_NOT_FOUND", "Document was not found", err))
+	document, found := h.scopedReadDocument(c, scope)
+	if !found {
 		return
 	}
-	file, filename, err := h.service.KnowledgeService().GetKnowledgeFile(c.Request.Context(), document.ID)
+	fileCtx := sourceReadContext(c.Request.Context(), scope, document.TenantID)
+	file, filename, err := h.service.KnowledgeService().GetKnowledgeFile(fileCtx, document.ID)
 	if err != nil {
 		h.fail(c, appserviceError(http.StatusInternalServerError, "PREVIEW_FAILED", "Failed to retrieve document preview", err))
 		return
@@ -1100,14 +1147,13 @@ func newPixLabChunkView(chunk *types.Chunk) pixLabChunkView {
 }
 
 func (h *PixLabWorkbenchHandler) ListDocumentChunks(c *gin.Context) {
-	_, binding, ok := h.scope(c)
+	scope, ok := h.workbenchScope(c)
 	if !ok || !h.requireChunkService(c) {
 		return
 	}
 	documentID := c.Param("document_id")
-	document, err := h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), documentID)
-	if err != nil || document == nil || document.KnowledgeBaseID != binding.KnowledgeBaseID {
-		h.fail(c, appserviceError(http.StatusNotFound, "DOCUMENT_NOT_FOUND", "Document was not found", err))
+	document, found := h.scopedReadDocument(c, scope)
+	if !found {
 		return
 	}
 	pagination := &types.Pagination{
@@ -1119,7 +1165,8 @@ func (h *PixLabWorkbenchHandler) ListDocumentChunks(c *gin.Context) {
 		types.ChunkTypeImageCaption, types.ChunkTypeSummary, types.ChunkTypeTableSummary,
 		types.ChunkTypeTableColumn,
 	}
-	result, err := h.chunks.ListPagedChunksByKnowledgeID(c.Request.Context(), documentID, pagination, chunkTypes)
+	chunkCtx := sourceReadContext(c.Request.Context(), scope, document.TenantID)
+	result, err := h.chunks.ListPagedChunksByKnowledgeID(chunkCtx, documentID, pagination, chunkTypes)
 	if err != nil {
 		h.fail(c, err)
 		return
@@ -1131,7 +1178,7 @@ func (h *PixLabWorkbenchHandler) ListDocumentChunks(c *gin.Context) {
 	}
 	views := make([]pixLabChunkView, 0, len(chunks))
 	for _, chunk := range chunks {
-		if chunk == nil || chunk.KnowledgeBaseID != binding.KnowledgeBaseID || chunk.KnowledgeID != documentID {
+		if chunk == nil || chunk.KnowledgeBaseID != document.KnowledgeBaseID || chunk.KnowledgeID != documentID {
 			continue
 		}
 		views = append(views, newPixLabChunkView(chunk))
@@ -1150,14 +1197,23 @@ func (h *PixLabWorkbenchHandler) GetProjectChunk(c *gin.Context) {
 }
 
 func (h *PixLabWorkbenchHandler) getProjectChunk(c *gin.Context, documentID string) {
-	_, binding, ok := h.scope(c)
+	scope, ok := h.workbenchScope(c)
 	if !ok || !h.requireChunkService(c) {
 		return
 	}
 	chunk, err := h.chunks.GetChunkByID(c.Request.Context(), c.Param("chunk_id"))
-	if err != nil || chunk == nil || chunk.KnowledgeBaseID != binding.KnowledgeBaseID ||
-		(documentID != "" && chunk.KnowledgeID != documentID) {
+	if err != nil || chunk == nil {
+		// A PUBLIC source can live in another tenant; re-resolve unscoped and
+		// then check the chunk's knowledge base against the current scope.
+		chunk, err = h.chunks.GetChunkByIDOnly(c.Request.Context(), c.Param("chunk_id"))
+	}
+	if err != nil || chunk == nil {
 		h.fail(c, appserviceError(http.StatusNotFound, "CHUNK_NOT_FOUND", "Chunk was not found", err))
+		return
+	}
+	_, allowed := scope.AllowedKBSet()[chunk.KnowledgeBaseID]
+	if !allowed || (documentID != "" && chunk.KnowledgeID != documentID) {
+		h.fail(c, appserviceError(http.StatusNotFound, "CHUNK_NOT_FOUND", "Chunk was not found", nil))
 		return
 	}
 	h.success(c, http.StatusOK, newPixLabChunkView(chunk))
@@ -1184,6 +1240,37 @@ func newPixLabChatSessionView(value *types.Session) pixLabChatSessionView {
 		ID: value.ID, Title: value.Title, Description: value.Description,
 		CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 	}
+}
+
+// newRedactedPixLabChatSessionView replaces the title and description of a
+// session that contains withdrawn answers. The original title may describe the
+// withdrawn content, so it is not safe to return (G1 鎼?.3 step 4).
+func newRedactedPixLabChatSessionView(value *types.Session) pixLabChatSessionView {
+	view := newPixLabChatSessionView(value)
+	view.Title = pixLabRedactedSessionTitle
+	view.Description = ""
+	return view
+}
+
+// sessionHasRedactedAnswer reports whether a session contains at least one
+// answer that is no longer readable under the current scope. Only answers with
+// a lineage row can be redacted; answers that predate lineage recording were
+// produced before public sources existed, so their private knowledge base is
+// still readable and they stay visible.
+func (h *PixLabWorkbenchHandler) sessionHasRedactedAnswer(
+	c *gin.Context, scope *types.WorkbenchScope, sessionID string,
+) bool {
+	lineages, err := h.service.AnswerLineageBySessionIDs(c.Request.Context(), []string{sessionID})
+	if err != nil {
+		logger.Warnf(c.Request.Context(), "Failed to load answer lineage for session %s: %v", sessionID, err)
+		return false
+	}
+	for _, lineage := range lineages[sessionID] {
+		if lineage != nil && scope.LineageRedacted(lineage) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *PixLabWorkbenchHandler) ListChatSessions(c *gin.Context) {
@@ -1218,8 +1305,16 @@ func (h *PixLabWorkbenchHandler) ListChatSessions(c *gin.Context) {
 	if end > len(filtered) {
 		end = len(filtered)
 	}
+	scope, scopeOK := h.workbenchScope(c)
+	if !scopeOK {
+		return
+	}
 	views := make([]pixLabChatSessionView, 0, end-start)
 	for _, row := range filtered[start:end] {
+		if h.sessionHasRedactedAnswer(c, scope, row.ID) {
+			views = append(views, newRedactedPixLabChatSessionView(row))
+			continue
+		}
 		views = append(views, newPixLabChatSessionView(row))
 	}
 	h.success(c, http.StatusOK, gin.H{
@@ -1268,8 +1363,16 @@ func (h *PixLabWorkbenchHandler) GetChatSession(c *gin.Context) {
 	if _, _, ok := h.scope(c); !ok || !h.requireChatServices(c) {
 		return
 	}
+	scope, scopeOK := h.workbenchScope(c)
+	if !scopeOK {
+		return
+	}
 	session, ok := h.projectChatSession(c, c.Param("session_id"))
 	if !ok {
+		return
+	}
+	if h.sessionHasRedactedAnswer(c, scope, session.ID) {
+		h.success(c, http.StatusOK, newRedactedPixLabChatSessionView(session))
 		return
 	}
 	h.success(c, http.StatusOK, newPixLabChatSessionView(session))
@@ -1291,12 +1394,26 @@ func (h *PixLabWorkbenchHandler) DeleteChatSession(c *gin.Context) {
 }
 
 func (h *PixLabWorkbenchHandler) ChatMessages(c *gin.Context) {
-	_, binding, ok := h.scope(c)
-	if !ok || !h.requireChatServices(c) {
+	if _, _, ok := h.scope(c); !ok || !h.requireChatServices(c) {
 		return
 	}
-	if _, ok := h.projectChatSession(c, c.Param("session_id")); !ok {
+	scope, scopeOK := h.workbenchScope(c)
+	if !scopeOK {
 		return
+	}
+	sessionID := c.Param("session_id")
+	if _, ok := h.projectChatSession(c, sessionID); !ok {
+		return
+	}
+	lineages, lineageErr := h.service.AnswerLineageBySessionIDs(c.Request.Context(), []string{sessionID})
+	if lineageErr != nil {
+		logger.Warnf(c.Request.Context(), "Failed to load answer lineage for session %s: %v", sessionID, lineageErr)
+	}
+	lineageByMessage := make(map[string]*types.AnswerSourceLineage, len(lineages[sessionID]))
+	for _, lineage := range lineages[sessionID] {
+		if lineage != nil {
+			lineageByMessage[lineage.MessageID] = lineage
+		}
 	}
 	limit := parseBoundedInt(c.Query("limit"), 50, 1, 100)
 	var (
@@ -1323,10 +1440,28 @@ func (h *PixLabWorkbenchHandler) ChatMessages(c *gin.Context) {
 	views := make([]pixLabMessageView, 0, len(rows))
 	for _, row := range rows {
 		if row != nil {
-			views = append(views, h.newPixLabMessageView(c, binding, row))
+			views = append(views, h.newPixLabMessageView(c, scope, row, lineageByMessage[row.ID]))
 		}
 	}
 	h.success(c, http.StatusOK, gin.H{"messages": views})
+}
+
+// pixLabAnswerModes are the only answer modes the host may request. "quick"
+// runs the fast RAG pipeline, "agent" runs the configured agent.
+const (
+	pixLabAnswerModeQuick = "quick"
+	pixLabAnswerModeAgent = "agent"
+)
+
+// pixLabChatAnswerRequest is the complete accepted body of POST
+// /sessions/:id/answers. Anything else a client sends (knowledge_base_ids,
+// agent_id, scope_*, model overrides) is ignored by construction: the server
+// resolves the scope from the authenticated principal (G1 鎼?.2).
+type pixLabChatAnswerRequest struct {
+	Query           string `json:"query"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	DisableTitle    bool   `json:"disable_title,omitempty"`
+	Mode            string `json:"mode,omitempty"`
 }
 
 func (h *PixLabWorkbenchHandler) ChatAnswer(c *gin.Context) {
@@ -1338,36 +1473,147 @@ func (h *PixLabWorkbenchHandler) ChatAnswer(c *gin.Context) {
 		h.fail(c, appserviceError(http.StatusForbidden, "PROJECT_FORBIDDEN", "Principal cannot chat in this project", nil))
 		return
 	}
-	if _, ok := h.projectChatSession(c, c.Param("session_id")); !ok {
+	scope, scopeOK := h.workbenchScope(c)
+	if !scopeOK {
 		return
 	}
-	var request struct {
-		Query           string `json:"query" binding:"required"`
-		ReasoningEffort string `json:"reasoning_effort,omitempty"`
-		DisableTitle    bool   `json:"disable_title,omitempty"`
+	session, ok := h.projectChatSession(c, c.Param("session_id"))
+	if !ok {
+		return
 	}
+	var request pixLabChatAnswerRequest
 	decoder := json.NewDecoder(io.LimitReader(c.Request.Body, 256*1024))
 	if err := decoder.Decode(&request); err != nil || strings.TrimSpace(request.Query) == "" {
 		h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_REQUEST", "A non-empty query is required", err))
 		return
 	}
+	mode := strings.ToLower(strings.TrimSpace(request.Mode))
+	if mode == "" {
+		mode = pixLabAnswerModeQuick
+	}
+	if mode != pixLabAnswerModeQuick && mode != pixLabAnswerModeAgent {
+		h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_REQUEST", "mode must be 'quick' or 'agent'", nil))
+		return
+	}
+	// The private binding must be usable, otherwise there is no project scope
+	// to answer from. A project whose public sources all failed is still
+	// answerable from its private source.
+	if !scope.Ready {
+		h.fail(c, appserviceError(
+			http.StatusConflict, "BINDING_NOT_READY", "Project knowledge binding is not ready", nil,
+		))
+		return
+	}
+	if len(scope.Sources) == 0 {
+		h.fail(c, appserviceError(
+			http.StatusServiceUnavailable, "SCOPE_UNAVAILABLE", "No knowledge source is currently available", nil,
+		))
+		return
+	}
+	allowedKnowledgeBaseIDs := scope.AllowedKnowledgeBaseIDs()
+	excludedHistoryMessageIDs := h.redactedAnswerMessageIDs(c, scope, session.ID)
+	// Pairs the in-flight turn with the scope revision it runs under so a
+	// continuation attempt after a scope change can be rejected (G1 §6.2).
+	if err := h.service.RememberSessionScopeRevision(
+		c.Request.Context(), session.ID, scope.ScopeRevision,
+	); err != nil {
+		logger.Warnf(c.Request.Context(), "Failed to remember session scope revision: %v", err)
+	}
 	forward := sessionhandler.CreateKnowledgeQARequest{
-		Query: request.Query, KnowledgeBaseIDs: []string{binding.KnowledgeBaseID},
-		AgentID: binding.AgentID, AgentEnabled: true, Channel: h.service.WorkbenchChannel(binding.ProjectCode),
-		ReasoningEffort: request.ReasoningEffort, DisableTitle: request.DisableTitle,
+		Query:                     request.Query,
+		KnowledgeBaseIDs:          allowedKnowledgeBaseIDs,
+		AllowedKnowledgeBaseIDs:   allowedKnowledgeBaseIDs,
+		ExcludedHistoryMessageIDs: excludedHistoryMessageIDs,
+		AgentID:                   binding.AgentID,
+		AgentEnabled:              true,
+		Channel:                   h.service.WorkbenchChannel(binding.ProjectCode),
+		ReasoningEffort:           request.ReasoningEffort,
+		DisableTitle:              request.DisableTitle,
 	}
 	body, err := json.Marshal(forward)
 	if err != nil {
 		h.fail(c, err)
 		return
 	}
+	// Record answer source lineage once the assistant message is final. The
+	// callback runs from the session handler's completion path, which is the
+	// only place that sees both the quick and the agent pipeline's final
+	// KnowledgeReferences.
+	hook := func(hookCtx context.Context, message *types.Message) error {
+		lineage := h.service.BuildAnswerSourceLineage(
+			binding, workbenchSession.Principal, session, scope, message,
+		)
+		return h.service.RecordAnswerSourceLineage(hookCtx, lineage)
+	}
+	c.Request = c.Request.WithContext(types.WithAnswerCompletionHook(c.Request.Context(), hook))
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Request.ContentLength = int64(len(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.URL.RawQuery = withoutQueryParameter(c.Request.URL.Query(), "resource_urls").Encode()
-	stopAuthorizationWatch := h.watchStreamAuthorization(c)
+	stopAuthorizationWatch := h.watchStreamAuthorization(c, workbenchSession.Principal.ScopeRevision)
 	defer stopAuthorizationWatch()
+	if mode == pixLabAnswerModeAgent {
+		h.invokeAgentQA(c)
+		return
+	}
+	h.invokeKnowledgeQA(c)
+}
+
+// redactedAnswerMessageIDs returns the assistant messages whose sources are no
+// longer readable under the current scope, so the next turn's history context
+// can replace them with a neutral marker (G1 鎼?.2).
+func (h *PixLabWorkbenchHandler) redactedAnswerMessageIDs(
+	c *gin.Context, scope *types.WorkbenchScope, sessionID string,
+) []string {
+	rows, err := h.messages.GetRecentMessagesBySession(c.Request.Context(), sessionID, 100)
+	if err != nil {
+		logger.Warnf(c.Request.Context(), "Failed to load recent messages for history redaction: %v", err)
+		return nil
+	}
+	lineages, err := h.service.AnswerLineageBySessionIDs(c.Request.Context(), []string{sessionID})
+	if err != nil {
+		logger.Warnf(c.Request.Context(), "Failed to load answer lineage for history redaction: %v", err)
+		return nil
+	}
+	lineageByMessage := make(map[string]*types.AnswerSourceLineage, len(lineages[sessionID]))
+	for _, lineage := range lineages[sessionID] {
+		if lineage != nil {
+			lineageByMessage[lineage.MessageID] = lineage
+		}
+	}
+	redacted := make([]string, 0)
+	for _, row := range rows {
+		if row == nil || row.Role != "assistant" {
+			continue
+		}
+		lineage := lineageByMessage[row.ID]
+		if lineage != nil {
+			if scope.LineageRedacted(lineage) {
+				redacted = append(redacted, row.ID)
+			}
+			continue
+		}
+		if !scope.LegacyMessageVisible(row) {
+			redacted = append(redacted, row.ID)
+		}
+	}
+	return redacted
+}
+
+func (h *PixLabWorkbenchHandler) invokeKnowledgeQA(c *gin.Context) {
+	if h.knowledgeQAInvoker != nil {
+		h.knowledgeQAInvoker(c)
+		return
+	}
 	h.sessionHandler.KnowledgeQA(c)
+}
+
+func (h *PixLabWorkbenchHandler) invokeAgentQA(c *gin.Context) {
+	if h.agentQAInvoker != nil {
+		h.agentQAInvoker(c)
+		return
+	}
+	h.sessionHandler.AgentQA(c)
 }
 
 func (h *PixLabWorkbenchHandler) StopChatAnswer(c *gin.Context) {
@@ -1384,16 +1630,57 @@ func (h *PixLabWorkbenchHandler) ContinueChatAnswer(c *gin.Context) {
 	if _, _, ok := h.scope(c); !ok || !h.requireChatServices(c) {
 		return
 	}
-	if _, ok := h.projectChatSession(c, c.Param("session_id")); !ok {
+	scope, scopeOK := h.workbenchScope(c)
+	if !scopeOK {
+		return
+	}
+	session, ok := h.projectChatSession(c, c.Param("session_id"))
+	if !ok {
+		return
+	}
+	// A browser that kept an interrupted stream open must not resume it with
+	// stale access after a grant/membership change (G1 §6.2): the pending turn
+	// records the revision it started under, and the referenced answer's
+	// lineage must still be readable under the current scope.
+	if !scope.Ready {
+		h.fail(c, appserviceError(
+			http.StatusConflict, "BINDING_NOT_READY", "Project knowledge binding is not ready", nil,
+		))
+		return
+	}
+	rejectContinuation := false
+	if stored, found := h.service.SessionScopeRevision(c.Request.Context(), session.ID); found &&
+		stored != scope.ScopeRevision {
+		rejectContinuation = true
+	}
+	if messageID := strings.TrimSpace(c.Query("message_id")); messageID != "" {
+		if lineage, err := h.service.AnswerLineageByMessageID(c.Request.Context(), messageID); err == nil &&
+			lineage != nil && scope.LineageRedacted(lineage) {
+			rejectContinuation = true
+		}
+	}
+	if rejectContinuation {
+		h.fail(c, appserviceError(
+			http.StatusConflict, "SCOPE_CHANGED",
+			"Knowledge scope changed; start a new question", nil,
+		))
 		return
 	}
 	c.Request.URL.RawQuery = withoutQueryParameter(c.Request.URL.Query(), "resource_urls").Encode()
-	stopAuthorizationWatch := h.watchStreamAuthorization(c)
+	stopAuthorizationWatch := h.watchStreamAuthorization(c, scope.ScopeRevision)
 	defer stopAuthorizationWatch()
 	h.sessionHandler.ContinueStream(c)
 }
 
-func (h *PixLabWorkbenchHandler) watchStreamAuthorization(c *gin.Context) func() {
+// watchStreamAuthorization cancels an in-flight answer when the host revokes the
+// principal, or when the project knowledge scope changed while the answer was
+// streaming (a revoked PUBLIC grant or a project scope revision bump). The
+// snapshot revision is captured when the stream starts; a different revision
+// from the host's validate response means the answer is being generated against
+// sources the caller may no longer read (G1 鎼?.2).
+func (h *PixLabWorkbenchHandler) watchStreamAuthorization(
+	c *gin.Context, snapshotScopeRevision int,
+) func() {
 	interval := h.streamAuthorizationCheckInterval
 	if interval <= 0 {
 		interval = pixLabStreamAuthorizationCheckInterval
@@ -1420,9 +1707,18 @@ func (h *PixLabWorkbenchHandler) watchStreamAuthorization(c *gin.Context) func()
 					checkTimeout = interval
 				}
 				checkCtx, cancelCheck := context.WithTimeout(context.Background(), checkTimeout)
-				_, _, _, err := h.service.Authenticate(checkCtx, token, projectCode, "", false)
+				principal, err := h.service.RevalidateScope(checkCtx, token, projectCode)
 				cancelCheck()
-				if err == nil {
+				revocationReason := ""
+				if err != nil {
+					revocationReason = err.Error()
+				} else if principal != nil && principal.ScopeRevision != snapshotScopeRevision {
+					revocationReason = fmt.Sprintf(
+						"knowledge scope revision changed from %d to %d",
+						snapshotScopeRevision, principal.ScopeRevision,
+					)
+				}
+				if revocationReason == "" {
 					continue
 				}
 				select {
@@ -1432,7 +1728,8 @@ func (h *PixLabWorkbenchHandler) watchStreamAuthorization(c *gin.Context) func()
 					return
 				default:
 				}
-				logger.Warnf(requestCtx, "PixLab workbench stream authorization was revoked: %v", err)
+				logger.Warnf(requestCtx,
+					"PixLab workbench stream authorization was revoked: %s", revocationReason)
 				close(revoked)
 				cancelRequest()
 				return
@@ -1478,47 +1775,120 @@ type pixLabCitationView struct {
 	StartAt          int                  `json:"start_at"`
 	EndAt            int                  `json:"end_at"`
 	SourceLocators   types.SourceLocators `json:"source_locators,omitempty"`
+	// SourceKind/SourceRef/SourceLabel identify which knowledge space the
+	// citation came from; they are computed from the current scope, never
+	// trusted from stored references (G1 搂6.3).
+	SourceKind      string `json:"source_kind,omitempty"`
+	SourceRef       string `json:"source_ref,omitempty"`
+	SourceLabel     string `json:"source_label,omitempty"`
+	KnowledgeBaseID string `json:"knowledge_base_id,omitempty"`
+}
+
+type pixLabSourceUsedView struct {
+	Kind  string `json:"kind"`
+	Ref   string `json:"ref"`
+	Label string `json:"label"`
+}
+
+type pixLabFailedSourceView struct {
+	Ref    string `json:"ref"`
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
 }
 
 type pixLabMessageView struct {
 	ID        string               `json:"id"`
 	Role      string               `json:"role"`
-	Content   string               `json:"content"`
+	Content   *string              `json:"content"`
 	Completed bool                 `json:"completed"`
 	Fallback  bool                 `json:"fallback,omitempty"`
 	Citations []pixLabCitationView `json:"citations"`
-	CreatedAt time.Time            `json:"created_at"`
-	UpdatedAt time.Time            `json:"updated_at"`
+	// Visibility is "visible" or "redacted_scope_changed"; a redacted message
+	// carries content=null and no citations (G1 搂6.3).
+	Visibility    string                   `json:"visibility"`
+	SourcesUsed   []pixLabSourceUsedView   `json:"sources_used"`
+	Coverage      string                   `json:"coverage"`
+	FailedSources []pixLabFailedSourceView `json:"failed_sources"`
+	// NoMatch marks a completed answer that used the whole readable scope and
+	// still had no evidence. The UI shows an explicit "没有找到依据" hint for
+	// it; all_failed answers (retrieval unavailable) must not use this flag.
+	NoMatch   bool      `json:"no_match,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 func (h *PixLabWorkbenchHandler) newPixLabMessageView(
 	c *gin.Context,
-	binding *types.PixLabProjectBinding,
+	scope *types.WorkbenchScope,
 	message *types.Message,
+	lineage *types.AnswerSourceLineage,
 ) pixLabMessageView {
+	view := pixLabMessageView{
+		ID: message.ID, Role: message.Role, Completed: message.IsCompleted,
+		Fallback: message.IsFallback, Visibility: "visible", Coverage: "complete",
+		Citations: []pixLabCitationView{}, SourcesUsed: []pixLabSourceUsedView{},
+		FailedSources: []pixLabFailedSourceView{},
+		CreatedAt:     message.CreatedAt, UpdatedAt: message.UpdatedAt,
+	}
+	// Redaction only ever applies to answers. Reauthorization rules (G1 搂6.3):
+	// a message with lineage is collapsed when any dependency is no longer in
+	// scope; a legacy message without lineage is collapsed unless every
+	// reference still belongs to the project's private knowledge base.
+	if message.Role == "assistant" {
+		redacted := false
+		if lineage != nil {
+			redacted = scope.LineageRedacted(lineage)
+		} else {
+			redacted = !scope.LegacyMessageVisible(message)
+		}
+		if redacted {
+			view.Visibility = "redacted_scope_changed"
+			view.Coverage = "all_failed"
+			return view
+		}
+	}
+	content := message.Content
+	view.Content = &content
+
 	citations := make([]pixLabCitationView, 0, len(message.KnowledgeReferences))
-	documentCache := map[string]*types.Knowledge{}
+	sourcesUsed := make([]pixLabSourceUsedView, 0)
+	usedSeen := make(map[string]struct{}, 2)
 	for _, reference := range message.KnowledgeReferences {
 		if reference == nil || reference.KnowledgeID == "" {
 			continue
 		}
-		allowed := reference.KnowledgeBaseID == binding.KnowledgeBaseID
-		var document *types.Knowledge
-		if cached, exists := documentCache[reference.KnowledgeID]; exists {
-			document = cached
-		} else {
-			document, _ = h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), reference.KnowledgeID)
-			documentCache[reference.KnowledgeID] = document
-		}
-		if document != nil {
-			allowed = document.KnowledgeBaseID == binding.KnowledgeBaseID
-		}
-		if !allowed {
-			continue
-		}
+		source, inScope := scope.SourceByKnowledgeBaseID(reference.KnowledgeBaseID)
 		fileName := reference.KnowledgeFilename
-		if document != nil && fileName == "" {
-			fileName = document.FileName
+		if !inScope {
+			// Older references may not carry a knowledge_base_id; resolve the
+			// document once and re-check it against the current scope.
+			document, err := h.service.KnowledgeService().GetKnowledgeByID(
+				c.Request.Context(), reference.KnowledgeID,
+			)
+			if err != nil || document == nil {
+				document, err = h.service.KnowledgeService().GetKnowledgeByIDOnly(
+					c.Request.Context(), reference.KnowledgeID,
+				)
+			}
+			if err != nil || document == nil || !h.allowedDocument(scope, document) {
+				continue
+			}
+			source, inScope = scope.SourceByKnowledgeBaseID(document.KnowledgeBaseID)
+			if !inScope {
+				continue
+			}
+			if fileName == "" {
+				fileName = document.FileName
+			}
+		} else if fileName == "" && source.Kind == types.PixLabSourceKindProject {
+			// Legacy references stored before KnowledgeFilename was populated.
+			// Only project documents are loaded: a cross-tenant public document
+			// is not readable through the project-tenant lookup.
+			if document, err := h.service.KnowledgeService().GetKnowledgeByID(
+				c.Request.Context(), reference.KnowledgeID,
+			); err == nil && document != nil {
+				fileName = document.FileName
+			}
 		}
 		citations = append(citations, pixLabCitationView{
 			ID: reference.ID, DocumentID: reference.KnowledgeID,
@@ -1526,13 +1896,39 @@ func (h *PixLabWorkbenchHandler) newPixLabMessageView(
 			Content: reference.Content, ChunkIndex: reference.ChunkIndex,
 			StartAt: reference.StartAt, EndAt: reference.EndAt,
 			SourceLocators: reference.SourceLocators,
+			SourceKind:     source.Kind, SourceRef: source.Ref, SourceLabel: source.Label,
+			KnowledgeBaseID: source.KnowledgeBaseID,
 		})
+		key := source.Kind + "\x00" + source.Ref
+		if _, seen := usedSeen[key]; !seen {
+			usedSeen[key] = struct{}{}
+			sourcesUsed = append(sourcesUsed, pixLabSourceUsedView{
+				Kind: source.Kind, Ref: source.Ref, Label: source.Label,
+			})
+		}
 	}
-	return pixLabMessageView{
-		ID: message.ID, Role: message.Role, Content: message.Content,
-		Completed: message.IsCompleted, Fallback: message.IsFallback,
-		Citations: citations, CreatedAt: message.CreatedAt, UpdatedAt: message.UpdatedAt,
+	view.Citations = citations
+	view.SourcesUsed = sourcesUsed
+	if lineage != nil {
+		for _, failed := range lineage.FailedSources {
+			view.FailedSources = append(view.FailedSources, pixLabFailedSourceView{
+				Ref: failed.Ref, Label: failed.Label, Reason: failed.Reason,
+			})
+		}
+		switch {
+		case len(view.FailedSources) == 0:
+			view.Coverage = "complete"
+		case len(citations) > 0:
+			view.Coverage = "partial"
+		default:
+			view.Coverage = "all_failed"
+		}
 	}
+	if message.Role == "assistant" && message.IsCompleted &&
+		len(citations) == 0 && view.Coverage == "complete" {
+		view.NoMatch = true
+	}
+	return view
 }
 
 func withoutQueryParameter(values url.Values, name string) url.Values {
@@ -1555,6 +1951,61 @@ func (h *PixLabWorkbenchHandler) scope(c *gin.Context) (*types.PixLabWorkbenchSe
 		return nil, nil, false
 	}
 	return session, binding, true
+}
+
+// workbenchScope returns the knowledge scope resolved by Authenticate for this
+// request. Every knowledge read must be bounded by it.
+func (h *PixLabWorkbenchHandler) workbenchScope(c *gin.Context) (*types.WorkbenchScope, bool) {
+	value, present := c.Get(pixLabScopeContextKey)
+	scope, typeOK := value.(*types.WorkbenchScope)
+	if !present || !typeOK || scope == nil {
+		h.fail(c, appserviceError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench authorization is missing", nil))
+		return nil, false
+	}
+	return scope, true
+}
+
+// allowedDocument reports whether the document belongs to a knowledge base in
+// the current scope. It is recomputed on every request: revoking a public
+// source removes its documents from the allowed set immediately.
+func (h *PixLabWorkbenchHandler) allowedDocument(
+	scope *types.WorkbenchScope, document *types.Knowledge,
+) bool {
+	if scope == nil || document == nil {
+		return false
+	}
+	_, allowed := scope.AllowedKBSet()[document.KnowledgeBaseID]
+	return allowed
+}
+
+// scopedReadDocument loads the :document_id path parameter and hides documents
+// outside the current knowledge scope behind a 404 that names nothing. PUBLIC
+// sources can live in another tenant, so a tenant-scoped miss falls back to the
+// unscoped lookup and is still checked against the scope.
+func (h *PixLabWorkbenchHandler) scopedReadDocument(
+	c *gin.Context, scope *types.WorkbenchScope,
+) (*types.Knowledge, bool) {
+	document, err := h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), c.Param("document_id"))
+	if err != nil || document == nil || !h.allowedDocument(scope, document) {
+		document, err = h.service.KnowledgeService().GetKnowledgeByIDOnly(c.Request.Context(), c.Param("document_id"))
+	}
+	if err != nil || document == nil || !h.allowedDocument(scope, document) {
+		h.fail(c, appserviceError(http.StatusNotFound, "DOCUMENT_NOT_FOUND", "Document was not found", err))
+		return nil, false
+	}
+	return document, true
+}
+
+// sourceReadContext re-scopes a read of an already-authorized source to that
+// source's tenant. It is only used after the knowledge base has been matched
+// against the current scope, so a cross-tenant PUBLIC document can be read.
+func sourceReadContext(
+	ctx context.Context, scope *types.WorkbenchScope, kbTenantID uint64,
+) context.Context {
+	if scope == nil || kbTenantID == 0 || kbTenantID == scope.PrivateTenantID {
+		return ctx
+	}
+	return context.WithValue(ctx, types.TenantIDContextKey, kbTenantID)
 }
 
 func (h *PixLabWorkbenchHandler) requireOrigin(c *gin.Context, projectCode string) bool {

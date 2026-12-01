@@ -51,6 +51,16 @@ type CreateKnowledgeQARequest struct {
 	Query string `json:"query"`
 	// Selected knowledge base ID for this request
 	KnowledgeBaseIDs []string `json:"knowledge_base_ids"`
+	// AllowedKnowledgeBaseIDs is a server-set (never client-set) upper bound on
+	// the knowledge bases this turn may retrieve from after every resolution
+	// step. The host-bridge workbench sends its resolved PROJECT + PUBLIC
+	// knowledge scope here; the QA service intersects the resolved scope with
+	// it and an empty set means no retrieval (G1 §6.2).
+	AllowedKnowledgeBaseIDs []string `json:"allowed_knowledge_base_ids,omitempty"`
+	// ExcludedHistoryMessageIDs lists previously persisted assistant messages
+	// whose sources are no longer readable. History loading replaces their
+	// content with a neutral marker (G1 §6.2).
+	ExcludedHistoryMessageIDs []string `json:"excluded_history_message_ids,omitempty"`
 	// Selected knowledge ID for this request
 	KnowledgeIDs []string `json:"knowledge_ids"`
 	// Whether agent mode is enabled for this request

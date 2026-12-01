@@ -123,6 +123,17 @@ const (
 	// ChatParserEngineContextKey carries the resolved parser engine
 	// from the agent's ChatParserEngineRules for chat attachment processing.
 	ChatParserEngineContextKey ContextKey = "ChatParserEngine"
+	// WorkbenchAnswerCompletionHookContextKey carries the host-bridge turn
+	// completion callback (see AnswerCompletionHookFromContext). The PixLab
+	// workbench handler sets it on the request before delegating to the
+	// session QA handler, so it can record answer source lineage once the
+	// assistant message is final and its KnowledgeReferences are persisted.
+	WorkbenchAnswerCompletionHookContextKey ContextKey = "WorkbenchAnswerCompletionHook"
+	// WorkbenchExcludedHistoryContextKey carries the assistant message IDs that
+	// must be replaced by a neutral marker when the next turn loads history.
+	// See WithExcludedHistoryMessageIDs. It is a restriction, so it must
+	// survive context detaches into the pipeline.
+	WorkbenchExcludedHistoryContextKey ContextKey = "WorkbenchExcludedHistory"
 )
 
 // String returns the string representation of the context key

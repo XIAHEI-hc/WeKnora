@@ -142,6 +142,18 @@ var contextCloneAcrossDetach = map[ContextKey]bool{
 	// The authenticated MCP endpoint. Read only by the MCP tool handlers on
 	// the request context that authenticated it.
 	MCPEndpointContextKey: false,
+
+	// The host-bridge answer completion hook. It must survive the detach:
+	// KnowledgeQA returns while the answer still streams in a background
+	// goroutine, and only the detached completion path can tell the host
+	// adapter that the assistant message (and its source lineage) is final.
+	// Dropping it would silently stop lineage recording for every answer.
+	WorkbenchAnswerCompletionHookContextKey: true,
+
+	// The host-bridge history redaction set. It is a restriction on what the
+	// model may see, so dropping it on a detach would replay withdrawn answer
+	// content into the next turn's context.
+	WorkbenchExcludedHistoryContextKey: true,
 }
 
 // ContextKeysClonedAcrossDetach returns the keys logger.CloneContext carries

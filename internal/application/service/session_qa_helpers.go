@@ -80,7 +80,74 @@ func (s *sessionService) resolveKnowledgeBases(
 	if err != nil {
 		return nil, nil, err
 	}
+	// A host-bridge request may cap the whole turn's knowledge scope (PROJECT +
+	// PUBLIC knowledge spaces, G1 §6.2). The cap is applied last, after every
+	// resolution step above, so an agent's KBSelectionMode=all or a tool search
+	// can never widen it. An empty allowed set means this turn retrieves from
+	// nothing; it must never fall back to a default workspace scope.
+	if req.AllowedKnowledgeBaseIDs != nil {
+		kbIDs, knowledgeIDs, req.TagScopes, err = s.clampKnowledgeScopeToAllowed(
+			ctx, req.AllowedKnowledgeBaseIDs, kbIDs, knowledgeIDs, req.TagScopes,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	return kbIDs, knowledgeIDs, nil
+}
+
+// clampKnowledgeScopeToAllowed intersects a resolved retrieval scope with the
+// absolute allowed knowledge-base set of the turn. Knowledge ids and tag scopes
+// whose knowledge base falls outside the set are dropped, so every later
+// retrieval target is a subset of the allowed set.
+func (s *sessionService) clampKnowledgeScopeToAllowed(
+	ctx context.Context,
+	allowedIDs, kbIDs, knowledgeIDs []string,
+	tagScopes []types.TagScope,
+) ([]string, []string, []types.TagScope, error) {
+	allowed := make(map[string]struct{}, len(allowedIDs))
+	for _, id := range allowedIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			allowed[id] = struct{}{}
+		}
+	}
+	clampedKBs := make([]string, 0, len(kbIDs))
+	for _, id := range kbIDs {
+		if _, ok := allowed[id]; ok {
+			clampedKBs = append(clampedKBs, id)
+		}
+	}
+	clampedScopes := make([]types.TagScope, 0, len(tagScopes))
+	for _, scope := range tagScopes {
+		if _, ok := allowed[scope.KnowledgeBaseID]; ok {
+			clampedScopes = append(clampedScopes, scope)
+		}
+	}
+	var clampedKnowledgeIDs []string
+	if len(knowledgeIDs) > 0 && len(allowed) > 0 {
+		tenantID, _ := types.TenantIDFromContext(ctx)
+		rows, err := s.knowledgeService.GetKnowledgeBatchWithSharedAccess(ctx, tenantID, knowledgeIDs)
+		if err != nil {
+			// Fail closed: an unverifiable file mention must not widen the scope.
+			logger.Warnf(ctx, "Dropping @mentioned knowledge ids: failed to resolve their knowledge bases: %v", err)
+			rows = nil
+		}
+		clampedKnowledgeIDs = make([]string, 0, len(rows))
+		for _, row := range rows {
+			if row == nil {
+				continue
+			}
+			if _, ok := allowed[row.KnowledgeBaseID]; ok {
+				clampedKnowledgeIDs = append(clampedKnowledgeIDs, row.ID)
+			}
+		}
+	} else if len(knowledgeIDs) > 0 {
+		// Nothing is allowed, so no file mention can be read either.
+		clampedKnowledgeIDs = nil
+	}
+	logger.Infof(ctx, "Clamped QA knowledge scope to host-allowed set: kbs %d->%d, knowledge %d->%d, tag scopes %d->%d",
+		len(kbIDs), len(clampedKBs), len(knowledgeIDs), len(clampedKnowledgeIDs), len(tagScopes), len(clampedScopes))
+	return clampedKBs, clampedKnowledgeIDs, clampedScopes, nil
 }
 
 // questionOriginAnchor returns the knowledge base a picked suggested question

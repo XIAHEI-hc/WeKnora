@@ -1,5 +1,48 @@
 export type WorkbenchCapability = 'read' | 'upload' | 'chat' | 'document:update'
 
+/** Where one searchable knowledge source comes from. */
+export type WorkbenchSourceKind = 'PUBLIC' | 'PROJECT'
+/** Scope readiness for a project: `unconfigured` blocks default QA. */
+export type WorkbenchCoverageStatus = 'ready' | 'partial' | 'unconfigured'
+/** Per-answer retrieval coverage. */
+export type WorkbenchMessageCoverage = 'complete' | 'partial' | 'all_failed'
+/** A stored answer is either readable or collapsed because scope changed. */
+export type WorkbenchMessageVisibility = 'visible' | 'redacted_scope_changed'
+
+/**
+ * One source of the project knowledge range. The project private knowledge base
+ * is `PROJECT`/writable; organization-maintained public sources are `PUBLIC` and
+ * read-only for the project.
+ */
+export interface WorkbenchSource {
+  ref: string
+  kind: WorkbenchSourceKind | string
+  label: string
+  knowledge_base_id: string
+  writable: boolean
+  document_count: number
+  status: string
+}
+
+/** A source the server wanted to include but could not use. */
+export interface WorkbenchFailedSource {
+  ref: string
+  label: string
+  reason: string
+}
+
+export interface WorkbenchCoverage {
+  status: WorkbenchCoverageStatus | string
+  failed_sources?: WorkbenchFailedSource[]
+}
+
+/** One source that contributed to a stored answer. */
+export interface WorkbenchSourceUsed {
+  kind: WorkbenchSourceKind | string
+  ref: string
+  label: string
+}
+
 export interface WorkbenchContext {
   project_code: string
   project_name: string
@@ -7,6 +50,14 @@ export interface WorkbenchContext {
   agent_id: string
   capabilities: WorkbenchCapability[]
   readiness: { parser: string; retrieval: string; chat: string }
+  /** Version of the project's authorized source set (PixLab is authoritative). */
+  scope_revision?: number
+  /** Every source in the current range; absent on pre-knowledge-spaces servers. */
+  sources?: WorkbenchSource[]
+  /** Range readiness, plus the sources that failed to resolve. */
+  coverage?: WorkbenchCoverage
+  /** Negotiated capabilities, currently `public_project_knowledge`. */
+  features?: string[]
 }
 
 export interface WorkbenchDocument {
@@ -71,6 +122,15 @@ export interface WorkbenchCitation {
   start_at: number
   end_at: number
   source_locators?: unknown[]
+  /** `PUBLIC` for organization public sources, `PROJECT` for the private KB. */
+  source_kind?: WorkbenchSourceKind | string
+  /** Logical public source id (`pub_<12 hex>`); never a physical KB id. */
+  source_ref?: string
+  /** Display label of the source (e.g. 研发交付规范). */
+  source_label?: string
+  knowledge_base_id?: string
+  /** Document version a stored citation pointed at when it was generated. */
+  version?: string | number
 }
 
 export interface WorkbenchChunk {
@@ -89,10 +149,20 @@ export interface WorkbenchChunk {
 export interface WorkbenchMessage {
   id: string
   role: 'user' | 'assistant' | 'system'
-  content: string
+  /** Null for a stored answer collapsed because the scope changed. */
+  content: string | null
   completed: boolean
   fallback?: boolean
-  citations: WorkbenchCitation[]
+  /** Absent on pre-knowledge-spaces servers; empty for redacted answers. */
+  citations?: WorkbenchCitation[]
+  /** `redacted_scope_changed` answers must not render body or citations. */
+  visibility?: WorkbenchMessageVisibility | string
+  /** Sources that actually contributed to this answer. */
+  sources_used?: WorkbenchSourceUsed[]
+  /** Retrieval coverage reported for this answer. */
+  coverage?: WorkbenchMessageCoverage | string
+  /** Sources that failed while answering this question. */
+  failed_sources?: WorkbenchFailedSource[]
   created_at: string
   updated_at: string
 }
@@ -110,7 +180,17 @@ export interface WorkbenchStreamEvent {
     knowledge_filename?: string
     content?: string
     chunk_index?: number
+    source_locators?: unknown[]
+    /** The stream carries the same source annotations as stored citations. */
+    source_kind?: WorkbenchSourceKind | string
+    source_ref?: string
+    source_label?: string
+    knowledge_base_id?: string
   }>
+  /** Sources that contributed to a streamed answer, when the server reports them. */
+  sources_used?: WorkbenchSourceUsed[]
+  coverage?: WorkbenchMessageCoverage | string
+  failed_sources?: WorkbenchFailedSource[]
   data?: Record<string, unknown>
 }
 

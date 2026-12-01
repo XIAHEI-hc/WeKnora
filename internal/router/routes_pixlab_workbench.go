@@ -5,6 +5,43 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// RegisterPixLabInternalRoutes registers the PixLab -> WeKnora internal
+// backchannel (G1 §5). It lives under the same /api/v1/pixlab-workbench prefix
+// as the browser surface but is a separate group: it never uses the workbench
+// Cookie/CSRF/Origin middleware and authenticates every request with the shared
+// HMAC key instead.
+//
+// The provisioning endpoints create the physical bindings (project -> private
+// KB, public source -> shared KB); the document endpoints maintain the public
+// source's knowledge base through the ordinary knowledge services, with the
+// service principal "pixlab:public-maintainer".
+func RegisterPixLabInternalRoutes(r *gin.Engine, internal *handler.PixLabPublicSourceHandler) {
+	if internal == nil {
+		return
+	}
+	backchannel := r.Group(
+		"/api/v1/pixlab-workbench/internal",
+		internal.RequireBackchannelSignature(),
+	)
+	backchannel.POST("/project-spaces", internal.ProvisionProjectSpace)
+	backchannel.POST("/public-sources", internal.ProvisionPublicSource)
+	backchannel.GET("/public-sources/:source_ref/summary", internal.PublicSourceSummary)
+	backchannel.GET("/public-sources/:source_ref/documents", internal.ListPublicSourceDocuments)
+	backchannel.POST("/public-sources/:source_ref/documents", internal.UploadPublicSourceDocument)
+	backchannel.POST(
+		"/public-sources/:source_ref/documents/:document_id/replace-file",
+		internal.ReplacePublicSourceDocument,
+	)
+	backchannel.GET(
+		"/public-sources/:source_ref/documents/:document_id/status",
+		internal.PublicSourceDocumentStatus,
+	)
+	backchannel.GET(
+		"/public-sources/:source_ref/documents/:document_id/preview",
+		internal.PreviewPublicSourceDocument,
+	)
+}
+
 // RegisterPixLabWorkbenchRoutes registers the self-authenticated workbench
 // surface before the normal WeKnora JWT/API-key middleware.
 func RegisterPixLabWorkbenchRoutes(r *gin.Engine, workbench *handler.PixLabWorkbenchHandler) {

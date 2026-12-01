@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	appservice "github.com/Tencent/WeKnora/internal/application/service"
 	sessionhandler "github.com/Tencent/WeKnora/internal/handler/session"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -24,7 +25,11 @@ import (
 )
 
 type handlerWorkbenchRepo struct {
-	binding *types.PixLabProjectBinding
+	binding     *types.PixLabProjectBinding
+	public      map[string]*types.PixLabPublicSourceBinding
+	lineages    map[string]*types.AnswerSourceLineage
+	upsertCalls int
+	upserted    []*types.AnswerSourceLineage
 }
 
 func (r *handlerWorkbenchRepo) GetProjectBinding(_ context.Context, _ string) (*types.PixLabProjectBinding, error) {
@@ -32,13 +37,92 @@ func (r *handlerWorkbenchRepo) GetProjectBinding(_ context.Context, _ string) (*
 	return &copy, nil
 }
 
-type handlerWorkbenchKB struct {
-	interfaces.KnowledgeBaseService
-	kb *types.KnowledgeBase
+func (r *handlerWorkbenchRepo) GetPublicSourceBinding(
+	_ context.Context, sourceRef string,
+) (*types.PixLabPublicSourceBinding, error) {
+	binding := r.public[sourceRef]
+	if binding == nil {
+		return nil, repository.ErrPixLabPublicSourceBindingNotFound
+	}
+	copy := *binding
+	return &copy, nil
 }
 
-func (s *handlerWorkbenchKB) GetKnowledgeBaseByID(_ context.Context, _ string) (*types.KnowledgeBase, error) {
-	copy := *s.kb
+func (r *handlerWorkbenchRepo) UpsertAnswerSourceLineage(
+	_ context.Context, lineage *types.AnswerSourceLineage,
+) error {
+	r.upsertCalls++
+	r.upserted = append(r.upserted, lineage)
+	if r.lineages == nil {
+		r.lineages = map[string]*types.AnswerSourceLineage{}
+	}
+	r.lineages[lineage.MessageID] = lineage
+	return nil
+}
+
+func (r *handlerWorkbenchRepo) GetAnswerSourceLineageByMessageID(
+	_ context.Context, messageID string,
+) (*types.AnswerSourceLineage, error) {
+	lineage := r.lineages[messageID]
+	if lineage == nil {
+		return nil, errors.New("answer source lineage not found")
+	}
+	copy := *lineage
+	return &copy, nil
+}
+
+func (r *handlerWorkbenchRepo) ListAnswerSourceLineageBySessionIDs(
+	_ context.Context, sessionIDs []string,
+) ([]*types.AnswerSourceLineage, error) {
+	wanted := make(map[string]struct{}, len(sessionIDs))
+	for _, id := range sessionIDs {
+		wanted[id] = struct{}{}
+	}
+	rows := make([]*types.AnswerSourceLineage, 0, len(r.lineages))
+	for _, lineage := range r.lineages {
+		if lineage == nil {
+			continue
+		}
+		if _, ok := wanted[lineage.SessionID]; !ok {
+			continue
+		}
+		copy := *lineage
+		rows = append(rows, &copy)
+	}
+	return rows, nil
+}
+
+type handlerWorkbenchKB struct {
+	interfaces.KnowledgeBaseService
+	kb     *types.KnowledgeBase
+	kbs    map[string]*types.KnowledgeBase
+	counts map[string]int64
+}
+
+func (s *handlerWorkbenchKB) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	return s.get(id)
+}
+
+func (s *handlerWorkbenchKB) GetKnowledgeBaseByIDOnly(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	return s.get(id)
+}
+
+func (s *handlerWorkbenchKB) FillKnowledgeBaseCounts(_ context.Context, kb *types.KnowledgeBase) error {
+	if kb != nil && s.counts != nil {
+		kb.KnowledgeCount = s.counts[kb.ID]
+	}
+	return nil
+}
+
+func (s *handlerWorkbenchKB) get(id string) (*types.KnowledgeBase, error) {
+	kb := s.kb
+	if s.kbs != nil {
+		kb = s.kbs[id]
+	}
+	if kb == nil {
+		return nil, errors.New("knowledge base not found")
+	}
+	copy := *kb
 	return &copy, nil
 }
 
@@ -113,6 +197,12 @@ func (s *handlerWorkbenchKnowledge) GetKnowledgeByID(_ context.Context, id strin
 	}
 	copy := *document
 	return &copy, nil
+}
+
+// GetKnowledgeByIDOnly serves the cross-tenant PUBLIC source fallback used by
+// the document/citation reauthorization paths.
+func (s *handlerWorkbenchKnowledge) GetKnowledgeByIDOnly(_ context.Context, id string) (*types.Knowledge, error) {
+	return s.GetKnowledgeByID(context.Background(), id)
 }
 
 func (s *handlerWorkbenchKnowledge) CreateKnowledgeFromFile(
@@ -193,6 +283,17 @@ type workbenchHandlerFixture struct {
 	csrfToken       string
 	redis           *redis.Client
 	principalClient *handlerPrincipalClient
+	repo            *handlerWorkbenchRepo
+	kbService       *handlerWorkbenchKB
+	binding         *types.PixLabProjectBinding
+}
+
+// updatePrincipal mutates the principal the host validate endpoint returns.
+// The next request through AuthenticateProject picks the change up.
+func (f *workbenchHandlerFixture) updatePrincipal(mutate func(*types.PixLabPrincipal)) {
+	f.principalClient.mu.Lock()
+	defer f.principalClient.mu.Unlock()
+	mutate(&f.principalClient.principal)
 }
 
 type handlerSessionService struct {
@@ -247,6 +348,11 @@ func (s *handlerChunkService) GetChunkByID(_ context.Context, id string) (*types
 	return &copy, nil
 }
 
+// GetChunkByIDOnly serves the cross-tenant PUBLIC source fallback.
+func (s *handlerChunkService) GetChunkByIDOnly(ctx context.Context, id string) (*types.Chunk, error) {
+	return s.GetChunkByID(ctx, id)
+}
+
 func (s *handlerChunkService) ListPagedChunksByKnowledgeID(
 	_ context.Context,
 	_ string,
@@ -288,13 +394,20 @@ func newWorkbenchHandlerFixture(t *testing.T) *workbenchHandlerFixture {
 		PermissionVersion: 2, BindingRevision: 3,
 		Capabilities: []string{types.PixLabCapabilityRead, types.PixLabCapabilityUpload, types.PixLabCapabilityChat},
 	}}
+	repo := &handlerWorkbenchRepo{binding: binding}
+	kbService := &handlerWorkbenchKB{
+		kbs: map[string]*types.KnowledgeBase{
+			"kb-p": {ID: "kb-p", TenantID: 10000, Name: "Project KB"},
+		},
+		counts: map[string]int64{"kb-p": 3},
+	}
 	service := appservice.NewPixLabWorkbenchServiceWithConfig(
 		appservice.PixLabWorkbenchConfig{
 			Enabled: true, InternalBaseURL: "http://pixlab.test", KeyID: "key", Secret: "secret",
 			PublicOrigin: "http://127.0.0.1:5173", SessionTTL: time.Hour, RequestTimeout: time.Second,
 		},
-		&handlerWorkbenchRepo{binding: binding}, redisClient,
-		&handlerWorkbenchKB{kb: &types.KnowledgeBase{ID: "kb-p", TenantID: 10000, Name: "Project KB"}},
+		repo, redisClient,
+		kbService, nil,
 		&handlerWorkbenchTenantRepo{tenant: &types.Tenant{ID: 10000}},
 		knowledge, principalClient,
 	)
@@ -303,7 +416,7 @@ func newWorkbenchHandlerFixture(t *testing.T) *workbenchHandlerFixture {
 	return &workbenchHandlerFixture{
 		handler: NewPixLabWorkbenchHandler(service), knowledge: knowledge,
 		sessionToken: sessionToken, csrfToken: csrfToken, redis: redisClient,
-		principalClient: principalClient,
+		principalClient: principalClient, repo: repo, kbService: kbService, binding: binding,
 	}
 }
 
@@ -319,7 +432,7 @@ func TestPixLabWorkbenchStreamAuthorizationRevocationCancelsRequest(t *testing.T
 	c.Request.AddCookie(&http.Cookie{Name: appservice.PixLabWorkbenchCookieName, Value: fixture.sessionToken})
 	c.Params = gin.Params{{Key: "project_code", Value: "PROJECT_P"}}
 
-	stop := fixture.handler.watchStreamAuthorization(c)
+	stop := fixture.handler.watchStreamAuthorization(c, 0)
 	defer stop()
 
 	select {
@@ -662,7 +775,11 @@ func TestPixLabWorkbenchPreviewHidesOtherKnowledgeBase(t *testing.T) {
 	require.Contains(t, response.Body.String(), "DOCUMENT_NOT_FOUND")
 }
 
-func TestPixLabWorkbenchMessageHistoryWhitelistsBoundKnowledgeBaseCitations(t *testing.T) {
+// A legacy answer (no lineage row) is only visible while every one of its
+// references still belongs to the project's private knowledge base. One foreign
+// reference is enough to collapse the whole message: filtering citations while
+// still returning the answer text would leak the withdrawn content (G1 閹?.3).
+func TestPixLabWorkbenchMessageHistoryCollapsesLegacyAnswerWithForeignCitation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	fixture := newWorkbenchHandlerFixture(t)
 	projectP := "PROJECT_P"
@@ -691,9 +808,51 @@ func TestPixLabWorkbenchMessageHistoryWhitelistsBoundKnowledgeBaseCitations(t *t
 	router.ServeHTTP(response, request)
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.Contains(t, response.Body.String(), "allowed.md")
-	require.NotContains(t, response.Body.String(), "secret.md")
-	require.NotContains(t, response.Body.String(), "ref-q")
+	body := response.Body.String()
+	require.Contains(t, body, `"visibility":"redacted_scope_changed"`)
+	require.Contains(t, body, `"content":null`)
+	require.Contains(t, body, `"citations":[]`)
+	require.NotContains(t, body, "secret.md")
+	require.NotContains(t, body, "allowed.md",
+		"the whole message is collapsed, not just its foreign citation")
+	require.NotContains(t, body, "ref-q")
+}
+
+// A legacy answer whose references all belong to the project's private
+// knowledge base stays visible and its citations are labelled PROJECT.
+func TestPixLabWorkbenchMessageHistoryKeepsLegacyPrivateAnswerWithSourceLabels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	projectP := "PROJECT_P"
+	fixture.knowledge.documents = map[string]*types.Knowledge{
+		"doc-p": {ID: "doc-p", KnowledgeBaseID: "kb-p", FileName: "allowed.md"},
+	}
+	fixture.handler.sessions = &handlerSessionService{sessions: []*types.Session{
+		{ID: "mine-p", TenantID: 10000, UserID: "pixlab:pixlab-user", PixLabProjectCode: &projectP},
+	}}
+	fixture.handler.messages = &handlerMessageService{messages: map[string][]*types.Message{
+		"mine-p": {{
+			ID: "message-1", SessionID: "mine-p", Role: "assistant", Content: "answer", IsCompleted: true,
+			KnowledgeReferences: types.References{
+				{ID: "ref-p", KnowledgeID: "doc-p", KnowledgeBaseID: "kb-p", KnowledgeTitle: "Allowed"},
+			},
+		}},
+	}}
+	fixture.handler.sessionHandler = &sessionhandler.Handler{}
+	router := gin.New()
+	router.GET("/api/v1/pixlab-workbench/projects/:project_code/sessions/:session_id/messages", fixture.handler.AuthenticateProject(), fixture.handler.ChatMessages)
+
+	request := authenticatedWorkbenchRequest(t, fixture, http.MethodGet, "/api/v1/pixlab-workbench/projects/PROJECT_P/sessions/mine-p/messages", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	body := response.Body.String()
+	require.Contains(t, body, `"content":"answer"`)
+	require.Contains(t, body, `"visibility":"visible"`)
+	require.Contains(t, body, `"allowed.md"`)
+	require.Contains(t, body, `"source_kind":"PROJECT"`)
+	require.Contains(t, body, `"source_label":"Project KB"`)
 }
 
 func TestPixLabWorkbenchDocumentStagesHideDocumentsFromOtherKnowledgeBases(t *testing.T) {

@@ -211,11 +211,17 @@ func (c *pixLabHTTPClient) Validate(ctx context.Context, principal types.PixLabP
 		PixLabSessionID   string `json:"pixlab_session_id"`
 		PermissionVersion int    `json:"permission_version"`
 		BindingRevision   int    `json:"binding_revision"`
+		// ScopeRevision is the stream/session snapshot. The host never rejects
+		// on a mismatch; the caller compares the returned value itself so it can
+		// cancel generation when the project's knowledge scope changed (G1 搂4.4
+		// / 搂6.2).
+		ScopeRevision int `json:"scope_revision,omitempty"`
 	}{
 		UserID: principal.UserID, ProjectCode: principal.ProjectCode,
 		PixLabSessionID:   principal.PixLabSessionID,
 		PermissionVersion: principal.PermissionVersion,
 		BindingRevision:   principal.BindingRevision,
+		ScopeRevision:     principal.ScopeRevision,
 	}
 	return c.post(ctx, "/api/v1/internal/weknora/principals/validate", payload)
 }
@@ -304,6 +310,7 @@ type PixLabWorkbenchService struct {
 	repository           interfaces.PixLabWorkbenchRepository
 	redis                *redis.Client
 	kbService            interfaces.KnowledgeBaseService
+	kbShareService       interfaces.KBShareService
 	tenantRepo           interfaces.TenantRepository
 	knowledge            interfaces.KnowledgeService
 	principal            PixLabPrincipalClient
@@ -314,12 +321,13 @@ func NewPixLabWorkbenchService(
 	repository interfaces.PixLabWorkbenchRepository,
 	redisClient *redis.Client,
 	kbService interfaces.KnowledgeBaseService,
+	kbShareService interfaces.KBShareService,
 	tenantRepo interfaces.TenantRepository,
 	knowledge interfaces.KnowledgeService,
 ) *PixLabWorkbenchService {
 	config := LoadPixLabWorkbenchConfig()
 	service := NewPixLabWorkbenchServiceWithConfig(
-		config, repository, redisClient, kbService, tenantRepo, knowledge, nil,
+		config, repository, redisClient, kbService, kbShareService, tenantRepo, knowledge, nil,
 	)
 	service.memoryLabProjectCode, service.memoryLabConfig = LoadMemoryLabWorkbenchConfig()
 	service.memoryLabPrincipal = newPixLabHTTPClient(service.memoryLabConfig)
@@ -331,6 +339,7 @@ func NewPixLabWorkbenchServiceWithConfig(
 	repository interfaces.PixLabWorkbenchRepository,
 	redisClient *redis.Client,
 	kbService interfaces.KnowledgeBaseService,
+	kbShareService interfaces.KBShareService,
 	tenantRepo interfaces.TenantRepository,
 	knowledge interfaces.KnowledgeService,
 	principalClient PixLabPrincipalClient,
@@ -340,7 +349,8 @@ func NewPixLabWorkbenchServiceWithConfig(
 	}
 	return &PixLabWorkbenchService{
 		config: config, repository: repository, redis: redisClient,
-		kbService: kbService, tenantRepo: tenantRepo, knowledge: knowledge, principal: principalClient,
+		kbService: kbService, kbShareService: kbShareService,
+		tenantRepo: tenantRepo, knowledge: knowledge, principal: principalClient,
 	}
 }
 
@@ -433,6 +443,15 @@ func (s *PixLabWorkbenchService) ExchangeTicket(
 	if err != nil {
 		return "", "", nil, nil, err
 	}
+	// A ticket is only exchangeable for a project whose private knowledge base
+	// is actually readable; scope resolution reports unavailability instead of
+	// failing, but session creation must not hand out a session that can never
+	// answer.
+	if _, kbErr := s.kbService.GetKnowledgeBaseByID(ctx, binding.KnowledgeBaseID); kbErr != nil {
+		return "", "", nil, nil, workbenchError(
+			http.StatusConflict, "BINDING_NOT_READY", "Bound knowledge base is unavailable", kbErr,
+		)
+	}
 	sessionToken, err := randomToken(32)
 	if err != nil {
 		return "", "", nil, nil, workbenchError(http.StatusInternalServerError, "WEKNORA_ERROR", "Failed to create workbench session", err)
@@ -461,58 +480,67 @@ func (s *PixLabWorkbenchService) Authenticate(
 	ctx context.Context,
 	sessionToken, projectCode, csrfToken string,
 	requireCSRF bool,
-) (*types.PixLabWorkbenchSession, *types.PixLabProjectBinding, context.Context, error) {
+) (*types.PixLabWorkbenchSession, *types.PixLabProjectBinding, *types.WorkbenchScope, context.Context, error) {
 	projectCode, err := normalizeProjectCode(projectCode)
 	if err != nil {
-		return nil, nil, ctx, err
+		return nil, nil, nil, ctx, err
 	}
 	if err := s.RequireEnabledForProject(projectCode); err != nil {
-		return nil, nil, ctx, err
+		return nil, nil, nil, ctx, err
 	}
 	if strings.TrimSpace(sessionToken) == "" {
-		return nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session is missing", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session is missing", nil)
 	}
 	raw, err := s.redis.Get(ctx, sessionRedisKey(sessionToken)).Bytes()
 	if errors.Is(err, redis.Nil) {
-		return nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session expired", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session expired", nil)
 	}
 	if err != nil {
-		return nil, nil, ctx, workbenchError(http.StatusServiceUnavailable, "SESSION_STORE_UNAVAILABLE", "Failed to read workbench session", err)
+		return nil, nil, nil, ctx, workbenchError(http.StatusServiceUnavailable, "SESSION_STORE_UNAVAILABLE", "Failed to read workbench session", err)
 	}
 	var session types.PixLabWorkbenchSession
 	if err := json.Unmarshal(raw, &session); err != nil {
-		return nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session is invalid", err)
+		return nil, nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session is invalid", err)
 	}
 	if session.Principal.ProjectCode != projectCode {
-		return nil, nil, ctx, workbenchError(http.StatusNotFound, "SESSION_SCOPE_MISMATCH", "Workbench resource was not found", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusNotFound, "SESSION_SCOPE_MISMATCH", "Workbench resource was not found", nil)
 	}
 	if requireCSRF && !hmac.Equal([]byte(session.CSRFHash), []byte(sha256Hex(csrfToken))) {
-		return nil, nil, ctx, workbenchError(http.StatusForbidden, "CSRF_FAILED", "CSRF validation failed", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusForbidden, "CSRF_FAILED", "CSRF validation failed", nil)
 	}
 	validated, err := s.principalForProject(projectCode).Validate(ctx, session.Principal)
 	if err != nil {
-		return nil, nil, ctx, err
+		return nil, nil, nil, ctx, err
 	}
 	if validated.UserID != session.Principal.UserID || validated.ProjectCode != projectCode ||
 		validated.PixLabSessionID != session.Principal.PixLabSessionID ||
 		validated.PermissionVersion != session.Principal.PermissionVersion ||
 		validated.BindingRevision != session.Principal.BindingRevision {
-		return nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Host principal changed", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Host principal changed", nil)
 	}
 	if !validated.HasCapability(types.PixLabCapabilityRead) {
-		return nil, nil, ctx, workbenchError(http.StatusForbidden, "PROJECT_FORBIDDEN", "Principal cannot access this project", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusForbidden, "PROJECT_FORBIDDEN", "Principal cannot access this project", nil)
 	}
-	session.Principal.Capabilities = validated.Capabilities
+	// The host's validate response is the current authority for scope data:
+	// capabilities, project scope revision and granted public sources. Refresh
+	// the in-memory session so every handler in this request sees one snapshot.
+	session.Principal.Capabilities = append([]string{}, validated.Capabilities...)
+	session.Principal.ScopeRevision = validated.ScopeRevision
+	session.Principal.PublicSourceRefs = append([]string{}, validated.PublicSourceRefs...)
+	session.Principal.Features = append([]string{}, validated.Features...)
+	session.Principal.OrganizationID = validated.OrganizationID
+	session.Principal.Host = validated.Host
+
 	binding, err := s.resolveBinding(ctx, session.Principal)
 	if err != nil {
-		return nil, nil, ctx, err
+		return nil, nil, nil, ctx, err
 	}
 	if s.tenantRepo == nil {
-		return nil, nil, ctx, workbenchError(http.StatusServiceUnavailable, "WEKNORA_ERROR", "Tenant repository is unavailable", nil)
+		return nil, nil, nil, ctx, workbenchError(http.StatusServiceUnavailable, "WEKNORA_ERROR", "Tenant repository is unavailable", nil)
 	}
 	tenant, err := s.tenantRepo.GetTenantByID(ctx, binding.TenantID)
 	if err != nil || tenant == nil || tenant.ID != binding.TenantID {
-		return nil, nil, ctx, workbenchError(http.StatusConflict, "BINDING_NOT_READY", "Bound tenant is unavailable", err)
+		return nil, nil, nil, ctx, workbenchError(http.StatusConflict, "BINDING_NOT_READY", "Bound tenant is unavailable", err)
 	}
 	workbenchUserID := s.WorkbenchUserID(session.Principal)
 	workbenchRole := types.TenantRoleViewer
@@ -528,16 +556,25 @@ func (s *PixLabWorkbenchService) Authenticate(
 	scoped = context.WithValue(scoped, types.TenantInfoContextKey, tenant)
 	scoped = context.WithValue(scoped, types.UserIDContextKey, workbenchUserID)
 	scoped = context.WithValue(scoped, types.TenantRoleContextKey, workbenchRole)
-	if session.Principal.HasCapability(types.PixLabCapabilityUpload) {
+
+	// Resolve the knowledge scope for this request. A private binding whose
+	// knowledge base is unavailable is not an authentication failure: the host
+	// UI must be able to render the "unconfigured" state (G1 §6.1), while
+	// answer requests turn it into 409 BINDING_NOT_READY.
+	scope, scopeErr := s.ResolveScope(scoped, binding, session.Principal, workbenchRole)
+	if scopeErr != nil {
+		return nil, nil, nil, ctx, scopeErr
+	}
+	if session.Principal.HasCapability(types.PixLabCapabilityUpload) && scope.Ready {
 		// The workbench never passes through the ordinary /api/v1/* KB guards, so
 		// it must mint the one-KB write grant the service layer requires for
 		// in-place updates and reparse. Read-only principals do not get it.
 		scoped, err = s.withWorkbenchWriteGrant(scoped, binding)
 		if err != nil {
-			return nil, nil, ctx, err
+			return nil, nil, nil, ctx, err
 		}
 	}
-	return &session, binding, scoped, nil
+	return &session, binding, scope, scoped, nil
 }
 
 // withWorkbenchWriteGrant authorizes the project's single bound knowledge base
@@ -567,7 +604,7 @@ func (s *PixLabWorkbenchService) ResumeSession(
 	ctx context.Context,
 	sessionToken, projectCode string,
 ) (string, time.Duration, *types.PixLabWorkbenchSession, *types.PixLabProjectBinding, error) {
-	session, binding, _, err := s.Authenticate(ctx, sessionToken, projectCode, "", false)
+	session, binding, _, _, err := s.Authenticate(ctx, sessionToken, projectCode, "", false)
 	if err != nil {
 		return "", 0, nil, nil, err
 	}
@@ -657,6 +694,98 @@ func (s *PixLabWorkbenchService) DeleteAuthenticatedSession(
 	return s.DeleteSession(ctx, sessionToken)
 }
 
+// RevalidateScope re-validates the stored principal against the host and
+// returns the host's current project knowledge scope revision. Streaming
+// handlers poll this so a mid-answer scope change (grant revoked, project
+// membership changed) cancels generation instead of finishing with sources the
+// caller may no longer read (G1 §6.2).
+//
+// It deliberately calls the principal-validate endpoint directly rather than
+// re-running the full Authenticate: the caller needs the returned revision to
+// compare with its own snapshot, and a scope revision change is not an
+// authentication change.
+func (s *PixLabWorkbenchService) RevalidateScope(
+	ctx context.Context,
+	sessionToken, projectCode string,
+) (*types.PixLabPrincipal, error) {
+	projectCode, err := normalizeProjectCode(projectCode)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.RequireEnabledForProject(projectCode); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(sessionToken) == "" {
+		return nil, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session is missing", nil)
+	}
+	raw, err := s.redis.Get(ctx, sessionRedisKey(sessionToken)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session expired", nil)
+	}
+	if err != nil {
+		return nil, workbenchError(http.StatusServiceUnavailable, "SESSION_STORE_UNAVAILABLE", "Failed to read workbench session", err)
+	}
+	var session types.PixLabWorkbenchSession
+	if err := json.Unmarshal(raw, &session); err != nil {
+		return nil, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Workbench session is invalid", err)
+	}
+	if session.Principal.ProjectCode != projectCode {
+		return nil, workbenchError(http.StatusNotFound, "SESSION_SCOPE_MISMATCH", "Workbench resource was not found", nil)
+	}
+	validated, err := s.principalForProject(projectCode).Validate(ctx, session.Principal)
+	if err != nil {
+		return nil, err
+	}
+	if validated.UserID != session.Principal.UserID || validated.ProjectCode != projectCode ||
+		validated.PixLabSessionID != session.Principal.PixLabSessionID ||
+		validated.PermissionVersion != session.Principal.PermissionVersion ||
+		validated.BindingRevision != session.Principal.BindingRevision {
+		return nil, workbenchError(http.StatusUnauthorized, "UNAUTHENTICATED", "Host principal changed", nil)
+	}
+	if !validated.HasCapability(types.PixLabCapabilityRead) {
+		return nil, workbenchError(http.StatusForbidden, "PROJECT_FORBIDDEN", "Principal cannot access this project", nil)
+	}
+	return validated, nil
+}
+
+// RememberSessionScopeRevision stores the business scope revision a session's
+// current turn is being generated under. Continue-stream reads it back: a
+// browser that resumes an interrupted stream after a grant was revoked (so the
+// revision changed) must be rejected instead of receiving the remaining answer
+// (G1 §6.2 continuation re-authorization).
+func (s *PixLabWorkbenchService) RememberSessionScopeRevision(
+	ctx context.Context, sessionID string, revision int,
+) error {
+	if s.redis == nil || strings.TrimSpace(sessionID) == "" || revision <= 0 {
+		return nil
+	}
+	ttl := s.Config().SessionTTL
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	return s.redis.Set(
+		ctx, sessionScopeRevisionKey(sessionID), strconv.Itoa(revision), ttl,
+	).Err()
+}
+
+// SessionScopeRevision returns the revision stored by RememberSessionScopeRevision.
+func (s *PixLabWorkbenchService) SessionScopeRevision(
+	ctx context.Context, sessionID string,
+) (int, bool) {
+	if s.redis == nil || strings.TrimSpace(sessionID) == "" {
+		return 0, false
+	}
+	raw, err := s.redis.Get(ctx, sessionScopeRevisionKey(sessionID)).Result()
+	if err != nil {
+		return 0, false
+	}
+	value, convErr := strconv.Atoi(strings.TrimSpace(raw))
+	if convErr != nil || value <= 0 {
+		return 0, false
+	}
+	return value, true
+}
+
 func (s *PixLabWorkbenchService) resolveBinding(
 	ctx context.Context,
 	principal types.PixLabPrincipal,
@@ -674,11 +803,10 @@ func (s *PixLabWorkbenchService) resolveBinding(
 	if binding.TenantID == 0 || binding.KnowledgeBaseID == "" || binding.AgentID == "" {
 		return nil, workbenchError(http.StatusConflict, "BINDING_NOT_READY", "Project knowledge binding is incomplete", nil)
 	}
+	// The knowledge base itself is validated by scope resolution rather than
+	// here: a missing private base is an "unconfigured" project, not an
+	// authentication failure (G1 §6.1). Answer requests still reject it.
 	ctx = types.WithExecutionTenant(ctx, binding.TenantID)
-	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, binding.KnowledgeBaseID)
-	if err != nil || kb == nil || kb.TenantID != binding.TenantID {
-		return nil, workbenchError(http.StatusConflict, "BINDING_NOT_READY", "Bound knowledge base is unavailable", err)
-	}
 	return binding, nil
 }
 
@@ -720,4 +848,8 @@ func sha256Hex(value string) string {
 
 func sessionRedisKey(token string) string {
 	return workbenchSessionPrefix + sha256Hex(token)
+}
+
+func sessionScopeRevisionKey(sessionID string) string {
+	return workbenchSessionPrefix + "scope-revision:" + strings.TrimSpace(sessionID)
 }

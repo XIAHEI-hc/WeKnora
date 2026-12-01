@@ -140,12 +140,26 @@ func loadAndProcessHistory(
 	if err != nil {
 		return nil, err
 	}
+	excluded := types.ExcludedHistoryMessageIDsFromContext(ctx)
 
 	historyMap := make(map[string]*types.History)
 	for _, message := range history {
 		h, ok := historyMap[message.RequestID]
 		if !ok {
 			h = &types.History{}
+		}
+		if _, redacted := excluded[message.ID]; redacted {
+			// The answer's sources are no longer readable by this caller. The
+			// turn stays in history so the model knows it happened, but neither
+			// its text nor its references may be replayed.
+			if message.Role == "user" {
+				h.Query = types.RedactedHistoryMarker
+			} else {
+				h.Answer = types.RedactedHistoryMarker
+			}
+			h.CreateAt = message.CreatedAt
+			historyMap[message.RequestID] = h
+			continue
 		}
 		if message.Role == "user" {
 			// RenderedContent is a snapshot of the prompt/context format used by

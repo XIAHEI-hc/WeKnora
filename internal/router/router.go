@@ -88,6 +88,7 @@ type RouterParams struct {
 	EmbedChannelHandler          *handler.EmbedChannelHandler
 	EmbedChannelService          interfaces.EmbedChannelService
 	PixLabWorkbenchHandler       *handler.PixLabWorkbenchHandler
+	PixLabPublicSourceHandler    *handler.PixLabPublicSourceHandler
 	MCPEndpointHandler           *handler.MCPEndpointHandler
 	MCPEndpointService           interfaces.MCPEndpointService
 	MCPServer                    *mcpserver.Server
@@ -196,6 +197,9 @@ func NewRouter(params RouterParams) *gin.Engine {
 	// backchannel validation. It must not inherit anonymous embed auth or the
 	// normal WeKnora JWT/API-key middleware.
 	RegisterPixLabWorkbenchRoutes(r, params.PixLabWorkbenchHandler)
+	// Server-to-server provisioning + public-document maintenance backchannel.
+	// Authenticated by the shared PixLab HMAC key, never by the workbench cookie.
+	RegisterPixLabInternalRoutes(r, params.PixLabPublicSourceHandler)
 
 	// Workspace MCP server surface (/mcp/:endpoint_id): bearer-token auth per
 	// endpoint, so it must precede the global Auth middleware.

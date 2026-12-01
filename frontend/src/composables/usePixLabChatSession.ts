@@ -1,6 +1,22 @@
-import { nextTick, onMounted, onUnmounted, reactive, ref, watch, type Ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { listChatMessages, stopChatAnswer, streamChatAnswer, WorkbenchApiError, type WorkbenchMessage } from '@/pixlab-workbench/api'
+import { listChatMessages, stopChatAnswer, streamChatAnswer, getContext, WorkbenchApiError, type WorkbenchMessage } from '@/pixlab-workbench/api'
+import { getActiveProjectContext, setActiveProjectContext } from '@/pixlab-workbench/context'
+import {
+  describeWorkbenchStreamError,
+  mapStreamKnowledgeReference,
+  mapWorkbenchMessage,
+  REDACTED_HISTORY_MESSAGE,
+  REASK_LABEL,
+  type WorkbenchChatMessage,
+} from '@/pixlab-workbench/messages'
+import {
+  clearWorkbenchScopeNotice,
+  getWorkbenchScopeNotice,
+  noticeActionLabel,
+  registerWorkbenchScopeAction,
+  showWorkbenchScopeNotice,
+} from '@/pixlab-workbench/scopeState'
 import { useChatStreamHandler } from '@/composables/useChatStreamHandler'
 import { useStickyBottomOnResize } from '@/composables/useStickyBottomOnResize'
 import { embedToast } from '@/utils/embedToast'
@@ -11,32 +27,8 @@ import {
   prependDistinctHistory,
 } from './pixlabChatHistory'
 
-type WorkbenchChatMessage = WorkbenchMessage & {
-  knowledge_references?: unknown[]
-  is_completed?: boolean
-  request_id?: string
-  isAgentMode?: boolean
-  isRagMode?: boolean
-}
-
-function mapMessage(message: WorkbenchMessage, knowledgeBaseId: string): WorkbenchChatMessage {
-  return {
-    ...message,
-    is_completed: message.completed,
-    request_id: message.id,
-    isAgentMode: false,
-    isRagMode: true,
-    knowledge_references: message.citations.map((citation) => ({
-      id: citation.id,
-      knowledge_id: citation.document_id,
-      knowledge_title: citation.document_title,
-      knowledge_filename: citation.document_file_name,
-      knowledge_base_id: knowledgeBaseId,
-      content: citation.content,
-      chunk_index: citation.chunk_index,
-      source_locators: citation.source_locators,
-    })),
-  }
+function currentScopeContext() {
+  return getActiveProjectContext()
 }
 
 export function usePixLabChatSession(options: {
@@ -62,8 +54,88 @@ export function usePixLabChatSession(options: {
   const oldestCursor = ref('')
   const scrollContainer = options.scrollContainer ?? ref<HTMLElement | null>(null)
   const userHasScrolledUp = ref(false)
+  const redactedMessageCount = computed(() =>
+    messagesList.filter((message) => Boolean(message.pixlab_redacted)).length,
+  )
   let streamController: AbortController | undefined
   let loadRevision = 0
+  let lastSentQuery = ''
+  let lastRedactedQuery = ''
+
+  function mapMessage(message: WorkbenchMessage): WorkbenchChatMessage {
+    return mapWorkbenchMessage(message, {
+      // The active context is provided by NativeProjectApp before the chat view
+      // mounts, so source labels/scope fallbacks are available here.
+      context: currentScopeContext(),
+      fallbackKnowledgeBaseId: options.knowledgeBaseId,
+    })
+  }
+
+  /**
+   * Re-read the project knowledge range after a scope change so the header strip
+   * and the next answer both reflect the currently authorized sources.
+   */
+  async function refreshScopeContext(): Promise<void> {
+    try {
+      const next = await getContext(options.projectCode)
+      setActiveProjectContext(next)
+    } catch {
+      // Keep the last known range; the next bootstrap/reload refreshes it.
+    }
+  }
+
+  function precedingUserQuery(rows: Record<string, unknown>[], index: number): string {
+    for (let cursor = index - 1; cursor >= 0; cursor--) {
+      if (rows[cursor]?.role === 'user') return String(rows[cursor]?.content || '')
+    }
+    return ''
+  }
+
+  /** Re-derive the redacted-history hint after every history load. */
+  function refreshRedactedHistoryNotice() {
+    const rows = messagesList as unknown as Record<string, unknown>[]
+    const noticeBefore = getWorkbenchScopeNotice().value
+    let latestRedactedQuery = ''
+    rows.forEach((message, index) => {
+      if (!message.pixlab_redacted) return
+      latestRedactedQuery = precedingUserQuery(rows, index) || latestRedactedQuery
+    })
+    if (latestRedactedQuery) lastRedactedQuery = latestRedactedQuery
+    if (rows.some((message) => message.pixlab_redacted)) {
+      showWorkbenchScopeNotice({
+        kind: 'redacted_history',
+        message: REDACTED_HISTORY_MESSAGE,
+        actionLabel: noticeActionLabel('redacted_history'),
+      })
+      // Redaction means the readable range moved; show the current sources once
+      // per history load, not on every older page.
+      if (noticeBefore?.kind !== 'redacted_history') void refreshScopeContext()
+    } else {
+      clearWorkbenchScopeNotice('redacted_history')
+    }
+  }
+
+  function lastUserQuery(): string {
+    for (let cursor = messagesList.length - 1; cursor >= 0; cursor--) {
+      if (messagesList[cursor]?.role === 'user') return String(messagesList[cursor]?.content || '')
+    }
+    return ''
+  }
+
+  /**
+   * Re-ask the question behind a redacted/scope-changed answer with the current
+   * authorization. Exposed for the workbench range strip's action button.
+   */
+  function reAskWithCurrentScope(): void {
+    if (isReplying.value) return
+    const query = (lastRedactedQuery || lastSentQuery || lastUserQuery()).trim()
+    if (!query) return
+    clearWorkbenchScopeNotice()
+    lastRedactedQuery = ''
+    void sendMsg(query)
+  }
+
+  let disposeScopeAction: (() => void) | undefined
 
   watch(() => messagesList.length, (length) => options.onMessagesChange?.(length > 0), { immediate: true })
 
@@ -131,8 +203,9 @@ export function usePixLabChatSession(options: {
         PIXLAB_CHAT_HISTORY_PAGE_SIZE,
       )
       if (revision !== loadRevision || sessionId !== options.sessionId.value) return
-      const mapped = result.messages.map((message) => mapMessage(message, options.knowledgeBaseId))
+      const mapped = result.messages.map((message) => mapMessage(message))
       messagesList.splice(0, messagesList.length, ...mapped as unknown as Record<string, unknown>[])
+      refreshRedactedHistoryNotice()
       oldestCursor.value = oldestHistoryCursor(result.messages)
       hasMoreHistory.value = historyPageMayHaveOlderRows(result.messages.length)
       scrollToBottom(true)
@@ -165,7 +238,7 @@ export function usePixLabChatSession(options: {
       )
       if (revision !== loadRevision || sessionId !== options.sessionId.value) return
       const nextCursor = oldestHistoryCursor(result.messages)
-      const mapped = result.messages.map((message) => mapMessage(message, options.knowledgeBaseId))
+      const mapped = result.messages.map((message) => mapMessage(message))
       const distinct = prependDistinctHistory(
         messagesList as unknown as WorkbenchChatMessage[],
         mapped,
@@ -175,6 +248,7 @@ export function usePixLabChatSession(options: {
         return
       }
       messagesList.unshift(...distinct as unknown as Record<string, unknown>[])
+      refreshRedactedHistoryNotice()
       oldestCursor.value = nextCursor
       hasMoreHistory.value = historyPageMayHaveOlderRows(result.messages.length)
       await nextTick()
@@ -192,6 +266,9 @@ export function usePixLabChatSession(options: {
     if (options.enabled && !options.enabled()) return
     const query = value.trim()
     if (!query || !options.sessionId.value || isReplying.value) return
+    clearWorkbenchScopeNotice()
+    lastSentQuery = query
+    lastRedactedQuery = ''
     prepareForNewOutgoingMessage()
     const now = new Date().toISOString()
     messagesList.push({ role: 'user', content: query, created_at: now, id: `pixlab-user-${Date.now()}` })
@@ -200,31 +277,75 @@ export function usePixLabChatSession(options: {
     scrollToBottom(true)
     streamController?.abort()
     streamController = new AbortController()
+    const mapOptions = {
+      context: currentScopeContext(),
+      fallbackKnowledgeBaseId: options.knowledgeBaseId,
+    }
     try {
       await streamChatAnswer(options.projectCode, options.sessionId.value, query, (event) => {
         if (event.assistant_message_id) currentAssistantMessageId.value = event.assistant_message_id
+        // Live references carry the same scope annotation as stored citations,
+        // so the drawer labels them identically before the history refresh.
+        const references = Array.isArray(event.knowledge_references)
+          ? event.knowledge_references.map((reference) =>
+            mapStreamKnowledgeReference(reference, mapOptions),
+          )
+          : event.knowledge_references
         // The workbench API deliberately has a smaller event envelope. Add the
         // stable message id expected by WeKnora's native stream renderer.
         processStreamChunk({
           ...event,
+          ...(references ? { knowledge_references: references } : {}),
           id: event.id || event.assistant_message_id || currentAssistantMessageId.value || undefined,
           is_completed: event.response_type === 'complete' || (event.response_type === 'answer' && event.done === true),
         } as unknown as Record<string, unknown>)
         if (event.response_type === 'session_title' && event.content) options.onSessionTitle?.(event.content)
-        if (event.response_type === 'error') throw new Error(event.content || t('error.streamFailed'))
+        if (event.response_type === 'error') {
+          const code = typeof event.data?.code === 'string' ? event.data.code : ''
+          const errorMessage = event.content || t('error.streamFailed')
+          if (code) throw new WorkbenchApiError(0, code, errorMessage)
+          throw new Error(errorMessage)
+        }
       }, streamController.signal)
       await loadMessages()
+      refreshRedactedHistoryNotice()
     } catch (error) {
       if ((error as Error).name !== 'AbortError') {
-        const message = error instanceof WorkbenchApiError ? error.message : t('error.streamFailed')
-        const assistant = [...messagesList].reverse().find((item) => item.role === 'assistant')
-        if (assistant) {
-          assistant.content = message
-          assistant.is_completed = true
+        const described = describeWorkbenchStreamError(error)
+        if (described.kind === 'generic') {
+          const message = error instanceof WorkbenchApiError ? error.message : t('error.streamFailed')
+          const assistant = [...messagesList].reverse().find((item) => item.role === 'assistant')
+          if (assistant) {
+            assistant.content = message
+            assistant.is_completed = true
+          } else {
+            messagesList.push({ role: 'assistant', content: message, is_completed: true, created_at: new Date().toISOString() })
+          }
+          embedToast(message)
         } else {
-          messagesList.push({ role: 'assistant', content: message, is_completed: true, created_at: new Date().toISOString() })
+          // Scope change / all-sources failure: the turn is over, but the range
+          // strip offers to ask again (re-ask) or retry under the current scope.
+          const assistant = [...messagesList].reverse().find((item) => item.role === 'assistant')
+          if (assistant) {
+            assistant.content = described.message
+            assistant.knowledge_references = []
+            assistant.is_completed = true
+          } else {
+            messagesList.push({
+              role: 'assistant',
+              content: described.message,
+              is_completed: true,
+              created_at: new Date().toISOString(),
+            })
+          }
+          showWorkbenchScopeNotice({
+            kind: described.kind,
+            message: described.message,
+            actionLabel: noticeActionLabel(described.kind),
+          })
+          if (described.kind === 'scope_changed') void refreshScopeContext()
+          embedToast(described.message)
         }
-        embedToast(message)
       }
     } finally {
       isReplying.value = false
@@ -250,8 +371,13 @@ export function usePixLabChatSession(options: {
     if (options.enabled && !options.enabled()) return
     loading.value = false
     isReplying.value = false
+    disposeScopeAction = registerWorkbenchScopeAction(reAskWithCurrentScope)
   })
-  onUnmounted(() => streamController?.abort())
+  onUnmounted(() => {
+    streamController?.abort()
+    disposeScopeAction?.()
+    disposeScopeAction = undefined
+  })
 
   return {
     messagesList,
@@ -263,6 +389,7 @@ export function usePixLabChatSession(options: {
     scrollContainer,
     userHasScrolledUp,
     currentAssistantMessageId,
+    redactedMessageCount,
     shouldRenderAssistantMessage,
     shouldShowGlobalTypingIndicator,
     getUserQuery: (index: number) => String(messagesList[index - 1]?.content || ''),
@@ -272,6 +399,7 @@ export function usePixLabChatSession(options: {
     onClickScrollToBottom: () => { userHasScrolledUp.value = false; scrollToBottom(true) },
     sendMsg,
     handleStopGeneration,
+    reAskWithCurrentScope,
     setSuggestionAttribution: () => undefined,
   }
 }

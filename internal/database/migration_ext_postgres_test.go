@@ -178,7 +178,7 @@ func TestPostgresForkLegacyUpgradeReplaysConsumedUpstreamMigrations(t *testing.T
 	require.NoError(t, db.QueryRow(
 		`SELECT pixlab_project_code FROM sessions WHERE id = 'sess-legacy-1'`).Scan(&sessionProject))
 	require.Equal(t, "WK-E2E-20261005", sessionProject)
-	require.Equal(t, 1, postgresExtensionVersion(t, dsn))
+	require.Equal(t, 2, postgresExtensionVersion(t, dsn))
 
 	// Rolling the fork chain back leaves the upstream schema intact.
 	ext, err := migrate.New("file://migrations/ext/versioned", extDSN(t, dsn))

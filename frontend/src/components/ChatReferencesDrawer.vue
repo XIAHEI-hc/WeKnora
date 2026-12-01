@@ -39,6 +39,7 @@
             </h3>
           </div>
           <button
+            ref="closeButton"
             type="button"
             class="chat-references-panel__close"
             :aria-label="t('common.close')"
@@ -102,6 +103,21 @@
                   <div class="reference-item__document">
                     <ArtifactFileIcon :file-name="item.fileName || item.title" />
                     <div class="reference-item__document-main">
+                      <!-- Workbench citations may come from public (read-only) or
+                           project sources; native citations carry no scope fields
+                           and keep the original rendering. -->
+                      <div v-if="scopeMeta(item)" class="reference-item__scope">
+                        <span
+                          class="reference-source-badge"
+                          :class="scopeMeta(item)?.kind === 'PUBLIC' ? 'is-public' : 'is-project'"
+                        >{{ scopeMeta(item)?.kindLabel }}</span>
+                        <span v-if="scopeMeta(item)?.label" class="reference-item__scope-label">
+                          {{ scopeMeta(item)?.label }}
+                        </span>
+                        <span v-if="scopeMeta(item)?.version" class="reference-item__scope-version">
+                          版本 {{ scopeMeta(item)?.version }}
+                        </span>
+                      </div>
                       <div class="reference-item__title-row">
                         <h5 class="reference-item__title" :title="item.title">{{ item.title }}</h5>
                         <button
@@ -126,6 +142,9 @@
                           <t-icon name="jump" size="14px" />
                         </a>
                       </div>
+                      <p v-if="scopeMeta(item)?.locator" class="reference-item__locator">
+                        {{ scopeMeta(item)?.locator }}
+                      </p>
                       <p v-if="item.snippet && !expandedKeys.has(item.key)" class="reference-item__snippet">
                         {{ formatReferenceSnippet(item.snippet) }}
                       </p>
@@ -183,6 +202,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, w
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { REFERENCES_PANEL_WIDTH, useChatReferencesDrawer } from '@/composables/useChatReferencesDrawer'
+import {
+  buildCitationSourceIndex,
+  type CitationSourceMeta,
+  type TaggedKnowledgeReference,
+} from '@/pixlab-workbench/citationSources'
 import ArtifactFileIcon from '@/views/chat/components/ArtifactFileIcon.vue'
 import ChatReferenceSourceView from '@/components/ChatReferenceSourceView.vue'
 import PanelResizeHandle from '@/components/PanelResizeHandle.vue'
@@ -204,14 +228,25 @@ const router = useRouter()
 const drawer = useChatReferencesDrawer()
 
 const listElement = ref<HTMLElement | null>(null)
+const closeButton = ref<HTMLButtonElement | null>(null)
 const itemElements = new Map<string, HTMLElement>()
 const expandedKeys = reactive(new Set<string>())
 const pointerDownSelectionText = ref('')
 const panelEntered = ref(false)
+let previouslyFocused: HTMLElement | null = null
 
 const visible = computed(() => drawer?.visible.value ?? false)
 const references = computed(() => drawer?.references.value ?? [])
 const highlight = computed(() => drawer?.highlight.value ?? null)
+// Scope badges for workbench citations (public/project + source label + locator).
+// Native citations carry no source_kind, so the index stays empty for them.
+const citationSourceIndex = computed(() =>
+  buildCitationSourceIndex(references.value as TaggedKnowledgeReference[]),
+)
+
+function scopeMeta(item: ReferenceListItem): CitationSourceMeta | undefined {
+  return citationSourceIndex.value.get(item.key)
+}
 // The embed has no access to original files, so it always lists sources.
 const sourceTarget = computed(() => (props.embeddedMode && !props.projectCode ? null : drawer?.source.value ?? null))
 
@@ -336,6 +371,25 @@ function close() {
   drawer?.close()
 }
 
+function handleWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !visible.value) return
+  event.stopPropagation()
+  close()
+}
+
+function restoreFocus() {
+  const target = previouslyFocused
+  previouslyFocused = null
+  if (target && target.isConnected) target.focus()
+}
+
+function focusIntoPanel() {
+  void nextTick(() => closeButton.value?.focus())
+}
+
+onMounted(() => window.addEventListener('keydown', handleWindowKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', handleWindowKeydown))
+
 function setItemRef(key: string, el: HTMLElement | null) {
   if (!el) {
     itemElements.delete(key)
@@ -457,8 +511,14 @@ watch(visible, (open) => {
   if (!open) {
     panelEntered.value = false
     expandedKeys.clear()
+    // Keyboard users return to the citation/list entry that opened the drawer.
+    restoreFocus()
     return
   }
+  previouslyFocused = document.activeElement instanceof HTMLElement
+    ? document.activeElement
+    : null
+  focusIntoPanel()
 })
 </script>
 
@@ -708,6 +768,61 @@ watch(visible, (open) => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.reference-item__scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+
+/* Text and color both encode the source kind (contract §10 accessibility). */
+.reference-source-badge {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-pill);
+  font-size: var(--app-text-sm);
+  font-weight: 600;
+  line-height: 18px;
+
+  &.is-public {
+    color: #1d4ed8;
+    background: #eff6ff;
+    border-color: #bfdbfe;
+  }
+
+  &.is-project {
+    color: #047857;
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+  }
+}
+
+.reference-item__scope-label {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--app-text-sm);
+  color: var(--td-text-color-secondary);
+}
+
+.reference-item__scope-version {
+  flex: 0 0 auto;
+  font-size: var(--app-text-sm);
+  color: var(--td-text-color-placeholder);
+}
+
+.reference-item__locator {
+  margin: 2px 0 0;
+  font-size: var(--app-text-sm);
+  line-height: 1.3;
+  color: var(--td-text-color-placeholder);
 }
 
 .reference-item__title-row {
