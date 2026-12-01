@@ -7,6 +7,11 @@ interface KnowledgeItem {
   title?: string;
   type?: string;
   parse_status?: string;
+  /**
+   * Server verdict on whether this principal may replace the stored file. When
+   * absent (open WeKnora mode) the knowledge-base edit permission is the gate.
+   */
+  can_update?: boolean;
 }
 
 const props = defineProps<{
@@ -14,6 +19,8 @@ const props = defineProps<{
   canDownload: boolean;
   canMutateKnowledge: boolean;
   canReparse: boolean;
+  /** Whether this session may replace document files in the knowledge base at all. */
+  canUpdateKnowledge?: boolean;
   restrictedProject?: boolean;
   traceVisible: boolean;
   /** Whether the knowledge base has a folder structure to file documents into. */
@@ -23,6 +30,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'download'): void;
   (e: 'edit'): void;
+  (e: 'replace'): void;
   (e: 'view-trace'): void;
   (e: 'reparse'): void;
   (e: 'cancel-parse'): void;
@@ -38,6 +46,18 @@ const CANCELABLE_PARSE_STATUSES = new Set(['pending', 'processing', 'finalizing'
 const isParseInFlight = computed(() =>
   CANCELABLE_PARSE_STATUSES.has(String(props.item.parse_status ?? ''))
 );
+
+/**
+ * In-place updates need a stored file (not a manual/URL document) and the
+ * per-document answer from the server when it provides one: upload permission
+ * covers your own documents, replacing a colleague's needs document:update.
+ */
+const canUpdate = computed(() => {
+  if (props.item.can_update !== undefined) return Boolean(props.item.can_update);
+  if (!props.canUpdateKnowledge) return false;
+  if (props.item.type && props.item.type !== 'file') return false;
+  return props.item.parse_status !== 'deleting';
+});
 
 const fileName = computed(() => props.item.file_name || props.item.title || props.item.id);
 </script>
@@ -57,6 +77,12 @@ const fileName = computed(() => props.item.file_name || props.item.title || prop
   <div v-if="!restrictedProject && item.type === 'manual'" class="doc-action-menu-item" @click.stop="emit('edit')">
     <t-icon class="icon" name="edit" />
     <span>{{ $t('knowledgeBase.editDocument') }}</span>
+  </div>
+
+  <!-- 更新文档：用新版文件原位替换，保留文档 ID、目录、标签与引用 -->
+  <div v-if="canUpdate" class="doc-action-menu-item" @click.stop="emit('replace')">
+    <t-icon class="icon" name="upload" />
+    <span>{{ $t('knowledgeBase.updateDocument') }}</span>
   </div>
 
   <!-- 查看处理过程 -->

@@ -1,4 +1,4 @@
-export type WorkbenchCapability = 'read' | 'upload' | 'chat'
+export type WorkbenchCapability = 'read' | 'upload' | 'chat' | 'document:update'
 
 export interface WorkbenchContext {
   project_code: string
@@ -17,6 +17,7 @@ export interface WorkbenchDocument {
   folder_path: string
   file_type: string
   file_size: number
+  file_hash?: string
   parse_status: string
   summary_status: string
   pending_subtasks_count: number
@@ -27,6 +28,8 @@ export interface WorkbenchDocument {
   last_activity_at?: string
   stall_state?: string
   can_reparse: boolean
+  /** Whether this principal may replace the stored file in place. */
+  can_update: boolean
 }
 
 export interface DocumentPage {
@@ -252,10 +255,112 @@ export function reparseDocument(projectCode: string, documentId: string) {
   )
 }
 
+/** One file the browser is about to upload, described before any bytes are sent. */
+export interface WorkbenchUploadPlanEntry {
+  client_id: string
+  relative_path: string
+  size: number
+  /** MD5 of the file bytes, or '' when the browser could not read the file. */
+  content_hash: string
+}
+
+export type WorkbenchUploadPlanAction = 'create' | 'replace' | 'unchanged' | 'ambiguous'
+
+export interface WorkbenchUploadPlanItem {
+  client_id: string
+  relative_path: string
+  file_name: string
+  folder_path: string
+  action: WorkbenchUploadPlanAction
+  reason?: string
+  verification: 'hash' | 'hash_missing' | 'hash_size_conflict' | 'no_match'
+  size_matches: boolean
+  document?: WorkbenchDocument
+  can_replace?: boolean
+  candidates?: WorkbenchDocument[]
+}
+
+export interface WorkbenchUploadPlan {
+  items: WorkbenchUploadPlanItem[]
+  counts: Record<WorkbenchUploadPlanAction, number>
+  document_update_granted: boolean
+}
+
+export interface WorkbenchDocumentUpdate {
+  id: number
+  created_at: string
+  actor?: string
+  outcome: string
+  changed: boolean
+  host?: string
+  project_code?: string
+  previous_file_hash?: string
+  file_hash?: string
+  previous_file_size?: number
+  file_size?: number
+  error?: string
+}
+
+/**
+ * Classify a batch before uploading it: new documents, in-place updates,
+ * unchanged skips and ambiguous same-name matches come back in one call, so the
+ * browser can ask for confirmation instead of silently overwriting.
+ */
+export function planDocumentUploads(
+  projectCode: string,
+  files: WorkbenchUploadPlanEntry[],
+) {
+  return request<WorkbenchUploadPlan>(projectPath(projectCode, '/documents/upload-plan'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ files }),
+  })
+}
+
+/**
+ * Replace a document's source file in place. The knowledge id, folder, tags and
+ * business links survive; the server cleans the old chunks/vectors/graph and
+ * re-parses the new file.
+ *
+ * `expectedFileHash` is the hash the dialog saw when it opened. Passing it makes
+ * the server refuse (409 UPDATE_CONFLICT) when someone else updated the document
+ * meanwhile, instead of silently discarding their change.
+ */
+export function replaceDocument(
+  projectCode: string,
+  documentId: string,
+  file: File,
+  options: {
+    fileName?: string
+    expectedFileHash?: string
+    metadata?: Record<string, string>
+  } = {},
+) {
+  const body = new FormData()
+  body.set('file', file)
+  if (options.fileName) body.set('fileName', options.fileName)
+  if (options.expectedFileHash) body.set('expected_file_hash', options.expectedFileHash)
+  if (options.metadata) body.set('metadata', JSON.stringify(options.metadata))
+  return request<{
+    changed: boolean
+    previous_file_hash?: string
+    document: WorkbenchDocument
+  }>(
+    projectPath(projectCode, `/documents/${encodeURIComponent(documentId)}/replace-file`),
+    { method: 'POST', body },
+  )
+}
+
+/** Update audit rows of one document, newest first. */
+export function listDocumentUpdates(projectCode: string, documentId: string, limit = 20) {
+  return request<{ updates: WorkbenchDocumentUpdate[] }>(
+    projectPath(projectCode, `/documents/${encodeURIComponent(documentId)}/updates?limit=${limit}`),
+  )
+}
+
 export function documentPreviewUrl(projectCode: string, documentId: string) {
   return projectPath(projectCode, `/documents/${encodeURIComponent(documentId)}/preview`)
 }
-
 export function getDocumentStages(projectCode: string, documentId: string) {
   return request<Record<string, unknown>>(
     projectPath(projectCode, `/documents/${encodeURIComponent(documentId)}/stages`),

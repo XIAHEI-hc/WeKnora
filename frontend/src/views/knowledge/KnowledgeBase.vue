@@ -39,7 +39,10 @@ import {
   moveKnowledgeToFolder,
   renameKnowledgeFolder,
   downKnowledgeDetails,
+  planKnowledgeUploads,
   type KnowledgeFolderTree,
+  type UploadPlanEntry,
+  type UploadPlanItem,
 } from "@/api/knowledge-base/index";
 import { isBatchDownloadableKnowledge } from './knowledgeDownloadFileName';
 import { waitForKnowledgeDeletion } from '@/utils/knowledgeDeletion';
@@ -47,7 +50,10 @@ import { knowledgeSpansPayloadHasTrace } from '@/utils/knowledgeTrace';
 import FAQEntryManager from './components/FAQEntryManager.vue';
 import DocumentListView from './components/DocumentListView.vue';
 import DocumentCardView from './components/DocumentCardView.vue';
+import DocumentReplaceDialog from './components/DocumentReplaceDialog.vue';
+import DocumentUploadPlanDialog from './components/DocumentUploadPlanDialog.vue';
 import DocumentBatchBar from './components/DocumentBatchBar.vue';
+import { type ReplaceTargetDocument, type UploadPlanRowInput } from './documentUpdate';
 import AssistantActionsButton from '@/components/assistant/AssistantActionsButton.vue';
 import KbUploadSourceDropdown from './components/KbUploadSourceDropdown.vue';
 import KbFolderTree from './components/KbFolderTree.vue';
@@ -90,6 +96,7 @@ import { useAssistantPageContext } from '@/composables/useAssistantPageContext';
 import type { ParserEngineInfo } from '@/api/system';
 import { getKnowledgeBaseById } from '@/api/knowledge-base/index';
 import { getActiveProjectContext } from '@/pixlab-workbench/context';
+import { safeFileMd5Hex } from '@/utils/md5';
 import { shouldReloadDocumentsForTagChange } from './projectDocumentLoadPolicy';
 const props = withDefaults(defineProps<{
   pixlabProject?: boolean;
@@ -1913,8 +1920,210 @@ const enqueueUploads = (
   });
 };
 
-const executeUrlImport = async (
-  url: string,
+// ── In-place document update and upload preflight ─────────────────────────
+//
+// Both the open WeKnora page and the embedded workbench use the same flow: pick
+// a new file → replace the existing document (same id, folder, tags, citations)
+// → the server cleans the old index and re-parses. A batch upload first asks the
+// server what each file would do, so nothing is overwritten silently.
+
+const replaceDialogVisible = ref(false);
+const replaceTarget = ref<ReplaceTargetDocument | null>(null);
+const uploadPlanVisible = ref(false);
+const uploadPlanEntries = ref<UploadPlanRowInput[]>([]);
+const uploadPlanOptions = ref<{
+  processConfig?: KnowledgeProcessOverrides;
+  tagIds?: string[];
+  targetFolder: string;
+}>({ targetFolder: ROOT_FOLDER_PATH });
+
+const projectCapabilities = computed<string[]>(
+  () => getActiveProjectContext()?.capabilities ?? [],
+);
+
+/** Whether this session may replace files in the current knowledge base at all. */
+const canUpdateKnowledgeFiles = computed(() => {
+  if (isFAQ.value) return false;
+  if (props.pixlabProject) return projectCapabilities.value.includes('upload');
+  return canMutateKnowledge.value;
+});
+
+/**
+ * Whether one document may be updated by this user. The server decides the per
+ * document answer (`can_update`); the fallback covers the open WeKnora mode,
+ * where the KB permission is the only gate and there is no host ownership.
+ */
+const canUpdateDocument = (item: any): boolean => {
+  if (!item || item.type === 'manual' || item.type === 'url') return false;
+  if (item.parse_status === 'deleting') return false;
+  if (item.can_update !== undefined) return Boolean(item.can_update);
+  return canUpdateKnowledgeFiles.value;
+};
+
+const openReplaceDialog = (item: any) => {
+  if (!item?.id || !canUpdateDocument(item)) return;
+  replaceTarget.value = {
+    id: item.id,
+    file_name: item.file_name || item.original_file_name || item.title || '',
+    folder_path: item.folder_path || '',
+    file_type: item.file_type || '',
+    file_size: typeof item.file_size === 'number' ? item.file_size : Number(item.file_size) || 0,
+    file_hash: item.file_hash || '',
+    updated_at: item.updated_at || '',
+  };
+  replaceDialogVisible.value = true;
+};
+
+const onDocumentReplaced = async ({ id, changed }: { id: string; changed: boolean }) => {
+  MessagePlugin.success(
+    changed
+      ? t('knowledgeBase.documentUpdate.submitted')
+      : t('knowledgeBase.documentUpdate.unchanged'),
+  );
+  resetPage();
+  await loadKnowledgeFiles(kbId.value);
+  void loadFolderTree(kbId.value);
+  if (changed) scheduleWikiStatusProbes();
+  const stillListed = (cardList.value || []).some((card: KnowledgeCard) => card.id === id);
+  if (!stillListed && id) {
+    // The document may have left the current folder filter; refresh the trace
+    // availability cache so the next open still offers the processing timeline.
+    traceAvailableById[id] = true;
+  }
+};
+
+const closeReplaceAndOpenTrace = (id: string) => {
+  replaceDialogVisible.value = false;
+  replaceTarget.value = null;
+  const list = cardList.value || [];
+  const index = list.findIndex((card: KnowledgeCard) => card.id === id);
+  if (index < 0) {
+    // The document left the current folder/filter view; resolve its folder first
+    // so the trace opens on the right document instead of a stale row.
+    pendingKnowledgeId.value = id;
+    void tryAutoOpenDocument();
+    return;
+  }
+  handleViewTrace(index, list[index] as KnowledgeCard);
+};
+
+/** Queue in-place replacements next to new uploads in the same progress panel. */const enqueueReplacements = (
+  replacements: Array<{ file: File; documentId: string; expectedFileHash?: string; folderPath: string }>,
+) => {
+  const targetKbId = kbId.value;
+  if (!targetKbId || replacements.length === 0) return;
+  uploadTasksStore.enqueue({
+    kbId: targetKbId,
+    kbName: kbInfo.value?.name || '',
+    uploads: replacements.map((item) => ({
+      file: item.file,
+      // Keep the document in its folder, but let the stored name follow the new
+      // file so a type change (e.g. .md → .pdf) also switches the parser.
+      fileName: item.folderPath ? `${item.folderPath}/${item.file.name}` : item.file.name,
+      replaceTargetId: item.documentId,
+      expectedFileHash: item.expectedFileHash,
+    })),
+  });
+};
+
+/**
+ * Ask the server what this batch would do before sending any bytes.
+ *
+ * Only when something would update, skip or needs a decision does the user see
+ * the plan dialog; a batch of brand-new files goes straight to the queue, so the
+ * common case keeps today's one-click behaviour.
+ */
+const runUploadPreflight = async (
+  files: File[],
+  options: { processConfig?: KnowledgeProcessOverrides; tagIds?: string[]; targetFolder: string },
+) => {
+  if (!kbId.value || files.length === 0) return;
+  if (!canUpdateKnowledgeFiles.value || files.length > 200) {
+    enqueueUploads(files, options);
+    return;
+  }
+  const loading = await MessagePlugin.loading({
+    content: t('knowledgeBase.uploadPlan.checking'),
+    duration: 0,
+  });
+  let plan;
+  try {
+    const entries: UploadPlanEntry[] = [];
+    for (const [index, file] of files.entries()) {
+      entries.push({
+        clientId: `file-${index}`,
+        // Same relative name the upload will use, so the server compares the
+        // file against the document it would actually replace.
+        relativePath: buildUploadFileName(file, options.targetFolder) || file.name,
+        size: file.size,
+        contentHash: (await safeFileMd5Hex(file)) || '',
+      });
+    }
+    plan = await planKnowledgeUploads(kbId.value, entries);
+  } catch {
+    // The preflight is an optimization, not a gate: if it fails, upload normally
+    // and let the server's own duplicate detection protect the knowledge base.
+    enqueueUploads(files, options);
+    return;
+  } finally {
+    loading.close?.();
+  }
+  const items: UploadPlanItem[] = plan?.items || [];
+  if (items.length !== files.length) {
+    // A plan that does not describe every file cannot drive a partial upload
+    // silently; fall back to the ordinary path, whose server-side duplicate
+    // detection still protects the knowledge base.
+    enqueueUploads(files, options);
+    return;
+  }
+  const needsAttention = items.some(
+    (item) => item.action === 'replace' || item.action === 'unchanged' || item.action === 'ambiguous',
+  );
+  if (!needsAttention) {
+    enqueueUploads(files, options);
+    return;
+  }
+  uploadPlanOptions.value = options;
+  uploadPlanEntries.value = items.flatMap((item, index) => {
+    const file = files[index];
+    if (!file) return [];
+    return [{ clientId: item.clientId, file, size: file.size, plan: item }];
+  });
+  uploadPlanVisible.value = true;
+};
+
+const onUploadPlanConfirm = (payload: {
+  creates: File[];
+  replacements: Array<{
+    file: File;
+    documentId: string;
+    expectedFileHash?: string;
+    relativePath: string;
+    folderPath: string;
+  }>;
+  skipped: number;
+}) => {
+  const options = uploadPlanOptions.value;
+  uploadPlanVisible.value = false;
+  if (payload.creates.length > 0) {
+    enqueueUploads(payload.creates, options);
+  }
+  if (payload.replacements.length > 0) {
+    enqueueReplacements(
+      payload.replacements.map((item) => ({
+        file: item.file,
+        documentId: item.documentId,
+        expectedFileHash: item.expectedFileHash,
+        folderPath: item.folderPath,
+      })),
+    );
+  }
+  if (payload.skipped > 0) {
+    MessagePlugin.info(t('knowledgeBase.uploadPlan.skipped', { count: payload.skipped }));
+  }
+};
+
+const executeUrlImport = async (  url: string,
   processConfig?: KnowledgeProcessOverrides,
   tagIds?: string[],
 ) => {
@@ -1969,7 +2178,10 @@ const handleUploadConfirmResult = async (result: UploadConfirmResult) => {
   const tagIds = result.tagIds || [];
 
   if (files.length > 0) {
-    enqueueUploads(files, {
+    // Batch uploads go through the preflight so a file that already exists is
+    // offered as an in-place update (or skipped when unchanged) instead of
+    // becoming a duplicate or being overwritten without asking.
+    await runUploadPreflight(files, {
       processConfig,
       tagIds,
       targetFolder: result.targetFolder || ROOT_FOLDER_PATH,
@@ -2008,7 +2220,7 @@ const handleUploadSourceFiles = (files: File[]) => {
   if (!ensureDocumentKbReady()) return;
   if (files.length === 0) return;
   if (props.pixlabProject) {
-    enqueueUploads(files, { targetFolder: selectedFolderPath.value });
+    void runUploadPreflight(files, { targetFolder: selectedFolderPath.value });
     return;
   }
   openUploadConfirmDialog(files);
@@ -2450,12 +2662,13 @@ const downloadKnowledge = async (item: KnowledgeCard) => {
 
 // Bridge card-view actions back to existing per-card handlers.
 const handleCardAction = (
-  action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
+  action: 'download' | 'edit' | 'reparse' | 'replace' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
   item: KnowledgeCard,
 ) => {
   const idx = (cardList.value || []).findIndex((i: KnowledgeCard) => i.id === item.id);
   if (action === 'download') return downloadKnowledge(item);
   if (action === 'edit') return handleManualEdit(idx, item);
+  if (action === 'replace') return openReplaceDialog(item);
   if (action === 'reparse') {
     if (isParseInFlight(item.parse_status)) return onReparseMenuClick(idx, item);
     return confirmRebuildKnowledge(idx, item);
@@ -2469,12 +2682,13 @@ const handleCardAction = (
 
 // Bridge list-view actions back to existing per-card handlers.
 const handleListAction = (
-  action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
+  action: 'download' | 'edit' | 'reparse' | 'replace' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
   item: KnowledgeCard,
 ) => {
   const idx = (cardList.value || []).findIndex((i: KnowledgeCard) => i.id === item.id);
   if (action === 'download') return downloadKnowledge(item);
   if (action === 'edit') return handleManualEdit(idx, item);
+  if (action === 'replace') return openReplaceDialog(item);
   if (action === 'reparse') return confirmRebuildKnowledge(idx, item);
   if (action === 'cancel-parse') return confirmCancelParseKnowledge(item);
   if (action === 'move') return handleMoveKnowledge(item);
@@ -2803,6 +3017,7 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     :can-edit="canEdit"
                     :can-download="canDownloadKnowledge"
                     :can-mutate-knowledge="canMutateKnowledge"
+                    :can-update-knowledge="canUpdateKnowledgeFiles"
                     :restricted-project="pixlabProject"
                     :trace-available-by-id="traceAvailableById"
                     :move-menu-mode="moveMenuMode"
@@ -2830,6 +3045,7 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     :sub-folders="visibleSubFolders"
                     :selected-ids="selectedIds"
                     :can-edit="canEdit" :can-download="canDownloadKnowledge" :can-mutate-knowledge="canMutateKnowledge"
+                    :can-update-knowledge="canUpdateKnowledgeFiles"
                     :restricted-project="pixlabProject"
                     :trace-visible-ids="traceAvailableById"
                     :move-menu-mode="moveMenuMode"
@@ -2913,6 +3129,17 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
     :pre-selected-tag-ids="batchTagPreSelectedIds"
     :confirm-loading="batchTagging"
     @update:visible="batchTagDialogVisible = $event" @confirm="onBatchTagConfirm" />
+
+  <!-- 文档原位更新：用新版文件替换源文件，保留 ID、目录、标签与引用 -->
+  <DocumentReplaceDialog v-if="replaceTarget" :visible="replaceDialogVisible" :kb-id="kbId"
+    :document="replaceTarget" :accept="acceptFileTypes" :restricted-project="pixlabProject"
+    @update:visible="(value: boolean) => { replaceDialogVisible = value; if (!value) replaceTarget = null; }"
+    @updated="onDocumentReplaced"
+    @view-trace="({ id }: { id: string }) => { closeReplaceAndOpenTrace(id); }" />
+
+  <!-- 批量上传前的冲突确认：新增 / 原位更新 / 未变化 / 需确认 -->
+  <DocumentUploadPlanDialog :visible="uploadPlanVisible" :entries="uploadPlanEntries"
+    @update:visible="uploadPlanVisible = $event" @confirm="onUploadPlanConfirm" />
 
 </template>
 <style>

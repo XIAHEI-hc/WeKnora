@@ -8905,6 +8905,73 @@
                 "x-agent-hint": "Creates a source document from complete Markdown. Set status publish to start asynchronous ingestion; omitted status defaults to draft without indexing. Use draft only when requested. Check knowledge.get_parse_progress."
             }
         },
+        "/knowledge-bases/{id}/knowledge/upload-plan": {
+            "post": {
+                "description": "在真正上传前，按目录、文件名与内容哈希把一批文件分为新增 / 原位更新 / 未变化 / 需确认，\n避免重复上传与静默覆盖。与嵌入式工作台共用同一套判定逻辑。",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "知识管理"
+                ],
+                "summary": "上传冲突预检",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "知识库ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "待上传文件清单",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handler.KnowledgeUploadPlanRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "预检结果",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_handler.DataResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "object"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "请求参数错误",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_errors.AppError"
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    },
+                    {
+                        "ApiKeyAuth": []
+                    }
+                ]
+            }
+        },
         "/knowledge-bases/{id}/knowledge/url": {
             "post": {
                 "description": "从指定URL抓取内容并创建知识条目。当提供 file_name/file_type 或 URL 路径含已知文件扩展名时，自动切换为文件下载模式",
@@ -11085,6 +11152,108 @@
                     "target": "knowledge.get"
                 },
                 "x-agent-hint": "Runs in the background; follow it with knowledge.get_parse_progress. Search results change meanwhile."
+            }
+        },
+        "/knowledge/{id}/replace-file": {
+            "post": {
+                "description": "用新文件替换已有 file 类型知识的源文件，保留知识 ID、目录、标签与业务关联，清理旧 chunk / 向量 / 图谱并自动重新解析。\n文件与现有内容完全一致时不重复解析：返回 changed=false 与现有知识，便于客户端安全重试。",
+                "consumes": [
+                    "multipart/form-data"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "知识管理"
+                ],
+                "summary": "原位更新知识文件",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "x-agent": "knowledge_id",
+                        "description": "知识ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "file",
+                        "description": "新版文件",
+                        "name": "file",
+                        "in": "formData",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "可选的新文件名或相对路径",
+                        "name": "fileName",
+                        "in": "formData"
+                    },
+                    {
+                        "type": "string",
+                        "description": "元数据JSON（合并到现有元数据）",
+                        "name": "metadata",
+                        "in": "formData"
+                    },
+                    {
+                        "type": "string",
+                        "description": "客户端读取时的文件哈希，用于并发冲突检测",
+                        "name": "expected_file_hash",
+                        "in": "formData"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "更新后的知识",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_handler.DataResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_types.Knowledge"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "请求参数错误",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_errors.AppError"
+                        }
+                    },
+                    "403": {
+                        "description": "权限不足",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_errors.AppError"
+                        }
+                    },
+                    "404": {
+                        "description": "知识不存在",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_errors.AppError"
+                        }
+                    },
+                    "409": {
+                        "description": "文档正在更新或已被他人更新",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_errors.AppError"
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    },
+                    {
+                        "ApiKeyAuth": []
+                    }
+                ]
             }
         },
         "/knowledge/{id}/spans": {
@@ -26100,6 +26269,25 @@
                 }
             }
         },
+        "github_com_Tencent_WeKnora_internal_application_service.UploadPlanEntry": {
+            "type": "object",
+            "properties": {
+                "client_id": {
+                    "type": "string"
+                },
+                "content_hash": {
+                    "description": "ContentHash is the client's MD5 of the file bytes, the same digest the\nserver computes. Empty when the client could not read the file.",
+                    "type": "string"
+                },
+                "relative_path": {
+                    "description": "RelativePath is the folder-qualified name, e.g. \"specs/api.md\".",
+                    "type": "string"
+                },
+                "size": {
+                    "type": "integer"
+                }
+            }
+        },
         "github_com_Tencent_WeKnora_internal_application_service.WikiLintIssue": {
             "type": "object",
             "properties": {
@@ -27969,7 +28157,8 @@
                 "wiki.content_changed",
                 "faq.import_started",
                 "faq.import_completed",
-                "faq.import_failed"
+                "faq.import_failed",
+                "knowledge.file_replaced"
             ],
             "x-enum-varnames": [
                 "AuditActionMemorySubjectsListed",
@@ -28039,7 +28228,8 @@
                 "AuditActionWikiContentChanged",
                 "AuditActionFAQImportStarted",
                 "AuditActionFAQImportCompleted",
-                "AuditActionFAQImportFailed"
+                "AuditActionFAQImportFailed",
+                "AuditActionKnowledgeFileReplaced"
             ]
         },
         "github_com_Tencent_WeKnora_internal_types.AuditLog": {
@@ -28058,6 +28248,7 @@
                     "x-agent": true
                 },
                 "actor_user_id": {
+                    "description": "ActorUserID / TargetUserID are VARCHAR(512) in this fork: host-bridge\nprincipals (\"pixlab:\u003cuuid\u003e\", \"memorylab:\u003cuuid\u003e\") are stored verbatim and\nthe wider column leaves headroom for future host prefixes. Upstream's\n000135 narrows to VARCHAR(64); the fork's ext migration widens it back to\n512 after the upstream chain runs (see migrations/ext/).",
                     "type": "string"
                 },
                 "created_at": {
@@ -35925,6 +36116,10 @@
                     "description": "PinnedAt records when the session was pinned; nil when not pinned.",
                     "type": "string"
                 },
+                "pixlab_project_code": {
+                    "description": "PixLabProjectCode scopes sessions created by the PixLab workbench.\nOrdinary Web, API, IM and embed sessions keep this column NULL.\nThe wire-contract name is kept for compatibility with PixLab and\nMemoryLab deployments (see docs/embed-workbench/).",
+                    "type": "string"
+                },
                 "sandbox_config_id": {
                     "description": "SandboxConfigID pins which sandbox config this session's CURRENT live\nsandbox was created on. Empty means no live sandbox;\nSandboxConfigIDGlobalDefault means the deployment-wide default config.\n\nThis is an ephemeral pin that dies with the sandbox, not a permanent\nowner: sessions outlive sandboxes by months, so treating it as\npermanent would make \"no session references this config\" never true.",
                     "type": "string"
@@ -36084,6 +36279,10 @@
                 },
                 "pinned_at": {
                     "description": "PinnedAt records when the session was pinned; nil when not pinned.",
+                    "type": "string"
+                },
+                "pixlab_project_code": {
+                    "description": "PixLabProjectCode scopes sessions created by the PixLab workbench.\nOrdinary Web, API, IM and embed sessions keep this column NULL.\nThe wire-contract name is kept for compatibility with PixLab and\nMemoryLab deployments (see docs/embed-workbench/).",
                     "type": "string"
                 },
                 "sandbox_config_id": {
@@ -41064,6 +41263,20 @@
                         "items": {
                             "type": "string"
                         }
+                    }
+                }
+            }
+        },
+        "internal_handler.KnowledgeUploadPlanRequest": {
+            "type": "object",
+            "required": [
+                "files"
+            ],
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/github_com_Tencent_WeKnora_internal_application_service.UploadPlanEntry"
                     }
                 }
             }

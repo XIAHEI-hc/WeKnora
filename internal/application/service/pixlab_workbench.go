@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -367,6 +368,13 @@ func (s *PixLabWorkbenchService) WorkbenchChannel(projectCode string) string {
 	return s.ConfigForProject(projectCode).normalizedChannel()
 }
 
+// WorkbenchSource is the host platform id of the adapter serving projectCode
+// ("pixlab", "memorylab", ...). It labels audit rows and document metadata so a
+// replacement can be traced back to the platform it came through.
+func (s *PixLabWorkbenchService) WorkbenchSource(projectCode string) string {
+	return s.ConfigForProject(projectCode).normalizedSource()
+}
+
 func (s *PixLabWorkbenchService) ConfigForOrigin(origin string) (PixLabWorkbenchConfig, bool) {
 	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
 	for _, config := range []PixLabWorkbenchConfig{s.config, s.memoryLabConfig} {
@@ -520,7 +528,37 @@ func (s *PixLabWorkbenchService) Authenticate(
 	scoped = context.WithValue(scoped, types.TenantInfoContextKey, tenant)
 	scoped = context.WithValue(scoped, types.UserIDContextKey, workbenchUserID)
 	scoped = context.WithValue(scoped, types.TenantRoleContextKey, workbenchRole)
+	if session.Principal.HasCapability(types.PixLabCapabilityUpload) {
+		// The workbench never passes through the ordinary /api/v1/* KB guards, so
+		// it must mint the one-KB write grant the service layer requires for
+		// in-place updates and reparse. Read-only principals do not get it.
+		scoped, err = s.withWorkbenchWriteGrant(scoped, binding)
+		if err != nil {
+			return nil, nil, ctx, err
+		}
+	}
 	return &session, binding, scoped, nil
+}
+
+// withWorkbenchWriteGrant authorizes the project's single bound knowledge base
+// for the current caller. The binding was already validated by resolveBinding,
+// and the caller's upload capability was checked by Authenticate.
+func (s *PixLabWorkbenchService) withWorkbenchWriteGrant(
+	ctx context.Context, binding *types.PixLabProjectBinding,
+) (context.Context, error) {
+	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, binding.KnowledgeBaseID)
+	if err != nil || kb == nil || kb.TenantID != binding.TenantID {
+		return ctx, workbenchError(
+			http.StatusConflict, "BINDING_NOT_READY", "Bound knowledge base is unavailable", err,
+		)
+	}
+	granted, grantErr := access.WithKBIngestGrant(ctx, kb, binding.TenantID)
+	if grantErr != nil {
+		return ctx, workbenchError(
+			http.StatusForbidden, "PROJECT_FORBIDDEN", "Principal cannot write to this project", grantErr,
+		)
+	}
+	return granted, nil
 }
 
 // ResumeSession revalidates an existing HttpOnly workbench session and rotates

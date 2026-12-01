@@ -29,10 +29,18 @@ func RegisterPixLabWorkbenchRoutes(r *gin.Engine, workbench *handler.PixLabWorkb
 	projects.GET("/documents", workbench.ListDocuments)
 	projects.POST("/documents", workbench.UploadDocument)
 	projects.POST("/documents/status", workbench.DocumentStatuses)
+	// Upload preflight: classify a batch as new / replace / unchanged / ambiguous
+	// before the browser sends any file bytes.
+	projects.POST("/documents/upload-plan", workbench.PlanDocumentUploads)
 	projects.GET("/documents/:document_id", workbench.GetDocument)
 	projects.GET("/documents/:document_id/stages", workbench.DocumentStages)
 	projects.GET("/documents/:document_id/preview", workbench.PreviewDocument)
 	projects.POST("/documents/:document_id/reparse", workbench.ReparseDocument)
+	// In-place source-file replacement. Same underlying service as the open
+	// POST /api/v1/knowledge/:id/replace-file, but authorized and scoped by the
+	// project binding.
+	projects.POST("/documents/:document_id/replace-file", workbench.ReplaceDocument)
+	projects.GET("/documents/:document_id/updates", workbench.DocumentUpdates)
 	projects.GET("/documents/:document_id/chunks", workbench.ListDocumentChunks)
 	projects.GET("/documents/:document_id/chunks/:chunk_id", workbench.GetDocumentChunk)
 	projects.GET("/chunks/:chunk_id", workbench.GetProjectChunk)

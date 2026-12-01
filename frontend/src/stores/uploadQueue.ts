@@ -30,6 +30,16 @@ export interface UploadPayload {
   file: File
   /** Path-qualified name the backend splits into folder + file name. */
   fileName?: string
+  /**
+   * Target knowledge id for an in-place update. When set, the queue calls the
+   * replace API instead of creating a new document, so the panel, its progress
+   * and its parse polling are reused unchanged for updates.
+   */
+  replaceTargetId?: string
+  /** File hash the user saw when the update started; guards against overwriting. */
+  expectedFileHash?: string
+  /** Destination folder of a newly created document; '' for the KB root. */
+  targetFolder?: string
 }
 
 export interface KnowledgeStatusRow {

@@ -18,7 +18,12 @@ test('selects multiple document tags and returns them with the confirmation resu
 
 test('uses confirmed tags for file and URL imports instead of reading the list filter at upload time', () => {
   assert.match(knowledgeBase, /const tagIds = result\.tagIds \|\| \[\]/)
-  assert.match(knowledgeBase, /enqueueUploads\(files, \{[\s\S]*?\btagIds,[\s\S]*?\}\)/)
+  // The batch now goes through the upload preflight (conflict detection) before
+  // it is enqueued, so the confirmed tags are handed to runUploadPreflight, which
+  // forwards them unchanged to enqueueUploads.
+  assert.match(knowledgeBase, /runUploadPreflight\(files, \{[\s\S]*?\btagIds,[\s\S]*?\}\)/)
+  assert.match(knowledgeBase, /const enqueueUploads = \([\s\S]*?tagIds: options\.tagIds/)
+  assert.match(knowledgeBase, /const runUploadPreflight = async \([\s\S]*?enqueueUploads\(files, options\)/)
   assert.match(knowledgeBase, /executeUrlImport\(url, processConfig, tagIds\)/)
   assert.doesNotMatch(
     knowledgeBase,

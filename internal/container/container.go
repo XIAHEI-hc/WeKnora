@@ -266,6 +266,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewTenantInvitationService))
 	must(container.Provide(service.NewAuditLogService))
 	must(container.Provide(service.NewAuditLogRetentionRunner))
+	// Shared in-place document update path for the open knowledge API and the
+	// embedding workbench. It owns the per-document update lock, the update audit
+	// row and the batch upload preflight, so neither HTTP surface re-implements
+	// file replacement on top of knowledgeService.ReplaceKnowledgeFile.
+	must(container.Provide(service.NewDocumentReplaceService))
 	must(container.Provide(service.NewKnowledgeBaseService))
 	must(container.Provide(service.NewGraphSearchService))
 	must(container.Provide(service.NewOrganizationService))

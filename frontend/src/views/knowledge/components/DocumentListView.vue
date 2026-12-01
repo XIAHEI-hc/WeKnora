@@ -34,6 +34,9 @@ interface KnowledgeItem {
   stalled_minutes?: number;
   stall_state?: string;
   can_reparse?: boolean;
+  /** Server verdict: this principal may replace the stored file. */
+  can_update?: boolean;
+  file_hash?: string;
 }
 
 const props = defineProps<{
@@ -43,6 +46,8 @@ const props = defineProps<{
   canEdit: boolean;
   canDownload: boolean;
   canMutateKnowledge: boolean;
+  /** Whether this session may replace document files in this knowledge base. */
+  canUpdateKnowledge?: boolean;
   restrictedProject?: boolean;
   traceVisibleIds: Record<string, boolean>;
   loading?: boolean;
@@ -73,7 +78,7 @@ const emit = defineEmits<{
   (e: 'open', item: KnowledgeItem): void;
   (e: 'toggle-row', id: string, checked: boolean, shiftKey: boolean): void;
   (e: 'toggle-all', checked: boolean): void;
-  (e: 'action', action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage', item: KnowledgeItem): void;
+  (e: 'action', action: 'download' | 'edit' | 'replace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage', item: KnowledgeItem): void;
   (e: 'probe-trace', item: KnowledgeItem): void;
   (e: 'tags-changed', payload?: { deletedTagId?: string }): void;
   (e: 'open-folder', path: string): void;
@@ -259,7 +264,7 @@ const onFolderPicked = (item: KnowledgeItem, path: string) => {
   emit('move-to-folder', item, path);
 };
 
-const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage', item: KnowledgeItem) => {
+const handleAction = (action: 'download' | 'edit' | 'replace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage', item: KnowledgeItem) => {
   // The folder picker opens inside this same popup, so keep the menu open.
   if (action === 'move-folder') {
     folderPickerItemId.value = item.id;
@@ -282,7 +287,8 @@ const projectTraceVisible = (item: KnowledgeItem): boolean => props.restrictedPr
 );
 
 const canShowActionMenu = (item: KnowledgeItem): boolean =>
-  props.canEdit || Boolean(item.can_reparse) || projectTraceVisible(item) || Boolean(props.traceVisibleIds[item.id]);
+  props.canEdit || Boolean(item.can_reparse) || Boolean(item.can_update) ||
+  Boolean(props.canUpdateKnowledge) || projectTraceVisible(item) || Boolean(props.traceVisibleIds[item.id]);
 
 </script>
 
@@ -430,10 +436,12 @@ const canShowActionMenu = (item: KnowledgeItem): boolean =>
                   :can-download="canDownload"
                   :can-mutate-knowledge="canMutateKnowledge"
                   :can-reparse="canEdit || Boolean(item.can_reparse)"
+                  :can-update-knowledge="Boolean(canUpdateKnowledge)"
                   :restricted-project="restrictedProject"
                   :trace-visible="projectTraceVisible(item) || !!traceVisibleIds[item.id] || (item.parse_status === 'pending' || item.parse_status === 'processing' || item.parse_status === 'finalizing')"
                   @download="handleAction('download', item)"
                   @edit="handleAction('edit', item)"
+                  @replace="handleAction('replace', item)"
                   @view-trace="handleAction('view-trace', item)"
                   @reparse="handleAction('reparse', item)"
                   @cancel-parse="handleAction('cancel-parse', item)"

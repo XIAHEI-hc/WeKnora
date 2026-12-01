@@ -69,6 +69,35 @@ WeKnora 复用自己的知识库、文档、问答、引用和会话组件。宿
 - 长时间流式回答期间持续复核宿主授权；
 - 不通过宿主网关暴露普通 WeKnora `/api/v1/*` 管理接口。
 
+### 2.4 capability 与文档更新
+
+宿主在 ticket 兑换和 principal 复核响应中下发 capability 列表，WeKnora 只做消费与复核，
+不做本地提升：
+
+| capability | 允许的操作 |
+|---|---|
+| `read` | 进入工作台、读取绑定知识库、预览与引用 |
+| `upload` | 新增文档、重试本人上传的文档、**更新本人上传的文档** |
+| `chat` | 项目内问答与会话 |
+| `document:update` | 更新项目内**他人上传**的文档（替换源文件会清理其索引） |
+
+“能上传”不等于“能覆盖别人的文档”：只有 `upload` 时，逐文档归属校验限定为上传者本人；
+需要覆盖项目内其他成员的文档，必须由宿主显式授予 `document:update`。该能力属于通用的
+多平台 Embedding 体系，PixLab、MemoryLab 和未来宿主共用同一套判定与接口，见
+[文档原位更新](./04-document-update.md)。
+
+更新相关能力仍走同一条受限 API 前缀，并继承 Cookie/CSRF/Origin/项目绑定校验：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `.../documents/:document_id/replace-file` | 原位更新源文件，保留文档 ID 与业务关联 |
+| POST | `.../documents/upload-plan` | 上传前按目录、文件名、内容 Hash 分类新增/更新/未变化/歧义 |
+| GET | `.../documents/:document_id/updates` | 该文档的更新审计记录 |
+
+普通 WeKnora 模式提供等价的 `POST /api/v1/knowledge/:id/replace-file` 与
+`POST /api/v1/knowledge-bases/:id/knowledge/upload-plan`，两者与嵌入接口共用同一个
+`DocumentReplaceService`，不存在第二套文件替换逻辑。
+
 ## 3. 建立会话的时序
 
 ```text

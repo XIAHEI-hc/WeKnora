@@ -39,6 +39,29 @@ MemoryLab uses `X-MemoryLab-*`, the `memorylab:` user namespace and the
 no supporting evidence in MemoryLab is an expected and required isolation
 result.
 
+## Capabilities and document update
+
+MemoryLab returns capabilities from its own bridge; WeKnora never derives them
+locally. `read` is required to enter the workbench, `upload` allows adding and
+updating the member's own documents, and `document:update` allows replacing a
+document another member uploaded. Do not grant `document:update` to roles that
+must not supersede a colleague's source document.
+
+In-place update reuses the same restricted paths as PixLab (the path prefix is a
+backward-compatible wire contract), scoped to the `MEMORYLAB_MRA` binding:
+
+| Method | Path |
+|---|---|
+| POST | `/api/v1/pixlab-workbench/projects/MEMORYLAB_MRA/documents/:document_id/replace-file` |
+| POST | `/api/v1/pixlab-workbench/projects/MEMORYLAB_MRA/documents/upload-plan` |
+| GET | `/api/v1/pixlab-workbench/projects/MEMORYLAB_MRA/documents/:document_id/updates` |
+
+The uploader metadata is written under the neutral `workbench_*` keys as well as
+the legacy `pixlab_*` keys, so ownership and update permissions are evaluated
+independently of the host platform. Behaviour, error codes and consistency
+guarantees are shared with PixLab: see
+[document in-place update](./04-document-update.md).
+
 ## Environment contract
 
 Generate one random secret of at least 32 bytes and inject the same Key ID and
@@ -146,6 +169,10 @@ Acceptance requires all of the following:
    `MEMORYLAB_MRA`; refresh resumes the same constrained session.
 6. Revoking the MemoryLab login or `knowledge:use` permission invalidates the
    next WeKnora request. PixLab's existing native workbench still works.
+7. Updating a document keeps its id and folder; a MemoryLab member without
+   `document:update` cannot replace another member's upload, and after the
+   grant the same request succeeds. A PixLab session cannot replace a
+   MemoryLab document even when its id is known (404).
 
 ## Rollback
 

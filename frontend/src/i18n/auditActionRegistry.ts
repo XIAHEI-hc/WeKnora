@@ -58,6 +58,7 @@ export const KB_ACTIVITY_ACTIONS = [
   'knowledge.updated',
   'knowledge.deleted',
   'knowledge.batch_deleted',
+  'knowledge.file_replaced',
   'knowledge.reparse_started',
   'knowledge.parse_canceled',
   'knowledge.move_started',

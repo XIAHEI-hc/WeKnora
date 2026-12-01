@@ -17,6 +17,7 @@ Run it after `docker compose up -d` in this directory:
 Every check prints PASS/FAIL; the process exits non-zero when anything failed.
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -200,10 +201,13 @@ def workbench_ticket(platform, user_id, project_code):
     return json_body(raw).get("data", {}).get("ticket", "")
 
 
-def workbench_revoke(platform, user_id, project_code, grant=False):
+def workbench_revoke(platform, user_id, project_code, grant=False, capabilities=None):
     host = "http://127.0.0.1:9001" if platform == "pixlab" else "http://127.0.0.1:9002"
     action = "grant" if grant else "revoke"
-    return request("POST", f"{host}/_test/{action}", {"user_id": user_id, "project_code": project_code})
+    payload = {"user_id": user_id, "project_code": project_code}
+    if capabilities is not None:
+        payload["capabilities"] = capabilities
+    return request("POST", f"{host}/_test/{action}", payload)
 
 
 def bind_project(project_code, project_name, tenant_id, kb_id, agent_id="builtin-quick-answer"):
@@ -241,23 +245,34 @@ def sse_text(raw):
 
 def upload_document(cookie, csrf, project_code, name, content):
     """Multipart upload through the restricted project API."""
+    return multipart_post(
+        APP + f"/api/v1/pixlab-workbench/projects/{project_code}/documents",
+        {"fileName": name}, name, content,
+        {"Origin": ORIGIN, "Cookie": cookie, "X-CSRF-Token": csrf},
+    )
+
+
+def multipart_post(url, fields, filename, content, headers):
+    """POST a single-file multipart body; returns (status, body)."""
     boundary = "----weknora-e2e-boundary"
     parts = [
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
         f"Content-Type: text/markdown\r\n\r\n{content}\r\n",
-        f'--{boundary}\r\nContent-Disposition: form-data; name="fileName"\r\n\r\n{name}\r\n',
-        f"--{boundary}--\r\n",
     ]
+    for field, value in (fields or {}).items():
+        if value is None:
+            continue
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"\r\n\r\n{value}\r\n')
+    parts.append(f"--{boundary}--\r\n")
     body = "".join(parts).encode()
     req = urllib.request.Request(
-        APP + f"/api/v1/pixlab-workbench/projects/{project_code}/documents",
+        url,
         data=body,
         method="POST",
         headers={
+            **headers,
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Origin": ORIGIN,
-            "Cookie": cookie,
-            "X-CSRF-Token": csrf,
             "Accept": "application/json",
         },
     )
@@ -266,6 +281,45 @@ def upload_document(cookie, csrf, project_code, name, content):
             return response.status, json_body(response.read())
     except urllib.error.HTTPError as exc:
         return exc.code, json_body(exc.read())
+
+
+def replace_document(cookie, csrf, project_code, document_id, name, content,
+                     expected_file_hash=None):
+    """Replace a project document's source file in place."""
+    return multipart_post(
+        APP + f"/api/v1/pixlab-workbench/projects/{project_code}/documents/{document_id}/replace-file",
+        {"fileName": name, "expected_file_hash": expected_file_hash}, name, content,
+        {"Origin": ORIGIN, "Cookie": cookie, "X-CSRF-Token": csrf},
+    )
+
+
+def native_upload(token, kb_id, name, content):
+    return multipart_post(
+        APP + f"/api/v1/knowledge-bases/{kb_id}/knowledge/file",
+        {"fileName": name}, name, content, auth(token),
+    )
+
+
+def native_replace(token, document_id, name, content):
+    return multipart_post(
+        APP + f"/api/v1/knowledge/{document_id}/replace-file",
+        {"fileName": name}, name, content, auth(token),
+    )
+
+
+def workbench_upload_plan(cookie, csrf, project_code, files):
+    status, _, raw = request(
+        "POST",
+        APP + f"/api/v1/pixlab-workbench/projects/{project_code}/documents/upload-plan",
+        {"files": files},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+        cookie=cookie,
+    )
+    return status, json_body(raw)
+
+
+def md5_hex(content):
+    return hashlib.md5(content.encode()).hexdigest()
 
 
 def main():
@@ -388,6 +442,153 @@ def main():
     check("pixlab: uploaded document listed",
           any((doc.get("file_name") or "").startswith("e2e-upload") for doc in documents),
           f"count={len(documents)}")
+
+    # --- in-place document update -----------------------------------------
+    # The same id must survive a replacement, so answers keep citing it.
+    uploaded = next((doc for doc in documents
+                     if (doc.get("file_name") or "").startswith("e2e-upload")), {})
+    document_id = uploaded.get("id", "")
+    original_content = "# Uploaded through the host bridge\n\nThis file proves the restricted upload path.\n"
+    original_hash = md5_hex(original_content)
+
+    # Two documents with the same name and different content are legitimate, so a
+    # same-named local file is ambiguous and must be resolved by the user.
+    upload_document(cookie, csrf, PIXLAB_PROJECT, "e2e-dup.md", "# Duplicate name A\n")
+    upload_document(cookie, csrf, PIXLAB_PROJECT, "e2e-dup.md", "# Duplicate name B\n")
+
+    plan_status, plan_body = workbench_upload_plan(cookie, csrf, PIXLAB_PROJECT, [
+        {"client_id": "same", "relative_path": "e2e-upload.md",
+         "size": len(original_content.encode()), "content_hash": original_hash},
+        {"client_id": "changed", "relative_path": "e2e-upload.md", "size": 11,
+         "content_hash": "0" * 32},
+        {"client_id": "brand-new", "relative_path": "e2e-new.md", "size": 7,
+         "content_hash": "1" * 32},
+        {"client_id": "ambiguous", "relative_path": "e2e-dup.md", "size": 8,
+         "content_hash": "2" * 32},
+    ])
+    plan_items = {
+        item.get("client_id"): item
+        for item in (plan_body.get("data") or {}).get("items", [])
+    }
+    check("pixlab: upload plan marks identical content unchanged",
+          plan_status == 200 and plan_items.get("same", {}).get("action") == "unchanged",
+          f"{plan_status} {json.dumps(plan_body)[:300]}")
+    check("pixlab: upload plan offers an in-place update for changed content",
+          plan_items.get("changed", {}).get("action") == "replace"
+          and (plan_items.get("changed", {}).get("document") or {}).get("id") == document_id,
+          json.dumps(plan_items.get("changed", {}))[:300])
+    check("pixlab: upload plan keeps unknown files as new",
+          plan_items.get("brand-new", {}).get("action") == "create",
+          json.dumps(plan_items.get("brand-new", {}))[:200])
+    check("pixlab: upload plan asks about a same-name document",
+          plan_items.get("ambiguous", {}).get("action") == "ambiguous"
+          and len(plan_items.get("ambiguous", {}).get("candidates") or []) >= 2,
+          json.dumps(plan_items.get("ambiguous", {}))[:300])
+
+    replaced_content = "# Replaced through the host bridge\n\nThe new version is searchable.\n"
+    replace_status, replace_body = replace_document(
+        cookie, csrf, PIXLAB_PROJECT, document_id, "e2e-upload-v2.md", replaced_content)
+    replaced = replace_body.get("data") or {}
+    check("pixlab: in-place update accepted",
+          replace_status == 200 and replaced.get("changed") is True,
+          f"{replace_status} {json.dumps(replace_body)[:300]}")
+    check("pixlab: in-place update keeps the document id",
+          (replaced.get("document") or {}).get("id") == document_id,
+          json.dumps(replaced)[:200])
+    check("pixlab: in-place update refreshed the stored hash and size",
+          (replaced.get("document") or {}).get("file_hash") == md5_hex(replaced_content)
+          and (replaced.get("document") or {}).get("file_size") == len(replaced_content),
+          json.dumps(replaced.get("document") or {})[:200])
+
+    # Retrying with the same bytes must be a no-op, not a second re-index.
+    retry_status, retry_body = replace_document(
+        cookie, csrf, PIXLAB_PROJECT, document_id, "e2e-upload-v2.md", replaced_content)
+    check("pixlab: repeating an update is idempotent",
+          retry_status == 200 and (retry_body.get("data") or {}).get("changed") is False,
+          f"{retry_status} {json.dumps(retry_body)[:200]}")
+
+    # A caller that read the document before somebody else replaced it gets a
+    # conflict instead of silently discarding the other change.
+    stale_status, _ = replace_document(
+        cookie, csrf, PIXLAB_PROJECT, document_id, "e2e-upload-v3.md", "# third\n",
+        expected_file_hash=original_hash)
+    check("pixlab: stale update precondition rejected", stale_status == 409, str(stale_status))
+
+    # Upload permission alone must not overwrite another member's document.
+    # Reset the capability list first: a previous run in the same mock host may
+    # already have granted document:update to this user.
+    workbench_revoke("pixlab", "user-b", PIXLAB_PROJECT, grant=True,
+                     capabilities=["read", "upload", "chat"])
+    _, hijack_cookie, hijack_csrf, _ = workbench_session("pixlab", PIXLAB_PROJECT, "user-b")
+    hijack_status, _ = replace_document(
+        hijack_cookie, hijack_csrf, PIXLAB_PROJECT, document_id, "e2e-hijack.md", "# hijack\n")
+    check("pixlab: update without document:update rejected", hijack_status == 403, str(hijack_status))
+
+    # With the explicit grant the same member may replace it, and the audit row
+    # names the capability that allowed it.
+    workbench_revoke("pixlab", "user-b", PIXLAB_PROJECT, grant=True,
+                     capabilities=["read", "upload", "chat", "document:update"])
+    _, manager_cookie, manager_csrf, _ = workbench_session("pixlab", PIXLAB_PROJECT, "user-b")
+    manager_status, manager_body = replace_document(
+        manager_cookie, manager_csrf, PIXLAB_PROJECT, document_id, "e2e-manager.md",
+        "# manager update\n")
+    check("pixlab: document:update allows replacing a member's document",
+          manager_status == 200 and (manager_body.get("data") or {}).get("changed") is True,
+          f"{manager_status} {json.dumps(manager_body)[:200]}")
+
+    # The update is recorded with the host, project and both hashes.
+    status, _, raw = request(
+        "GET", APP + f"/api/v1/knowledge-bases/{kb_id}/activity?action=knowledge.file_replaced&limit=20",
+        headers=auth(token))
+    activity_rows = json_body(raw).get("data") or []
+    matching_rows = [row for row in activity_rows if row.get("target_id") == document_id]
+    check("native: update audit recorded", status == 200 and len(matching_rows) >= 1,
+          f"{status} count={len(matching_rows)}")
+    first_details = (matching_rows[0].get("details") or {}) if matching_rows else {}
+    check("native: update audit carries host, project and both hashes",
+          first_details.get("host") == "pixlab"
+          and first_details.get("project_code") == PIXLAB_PROJECT
+          and bool(first_details.get("previous_file_hash"))
+          and bool(first_details.get("new_file_hash")),
+          json.dumps(first_details)[:300])
+
+    status, _, raw = request(
+        "GET", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/documents/{document_id}/updates",
+        cookie=cookie, headers={"Origin": ORIGIN})
+    updates = unwrap(json_body(raw)).get("updates") or []
+    check("pixlab: update history is scoped to the document",
+          status == 200 and len(updates) >= 1, f"{status} count={len(updates)}")
+
+    # Cross-project isolation for the new endpoint: a document that lives in the
+    # MemoryLab binding must be invisible to a PixLab project session, even when
+    # its id is known.
+    memorylab_status, memorylab_body = native_upload(
+        token, second_kb_id, "memorylab-only.md", "# MemoryLab only\n")
+    memorylab_document = unwrap(memorylab_body)
+    memorylab_document_id = memorylab_document.get("id", "") if isinstance(memorylab_document, dict) else ""
+    cross_status, _ = replace_document(
+        cookie, csrf, PIXLAB_PROJECT, memorylab_document_id, "memorylab-only.md", "# hijacked\n")
+    check("pixlab: replacing another project's document rejected",
+          memorylab_status in (200, 201) and cross_status == 404,
+          f"{memorylab_status} {cross_status}")
+
+    # The open API exposes the same replacement through the shared service.
+    native_upload_status, native_upload_body = native_upload(
+        token, kb_id, "native-replace.md", "# native v1\n")
+    native_document = unwrap(native_upload_body)
+    native_document_id = native_document.get("id", "") if isinstance(native_document, dict) else ""
+    native_status, native_body = native_replace(
+        token, native_document_id, "native-replace.md", "# native v2\n")
+    native_replaced = unwrap(native_body)
+    check("native: replace-file keeps the document id",
+          native_status == 200 and native_replaced.get("id") == native_document_id,
+          f"{native_upload_status} {native_status} {json.dumps(native_body)[:200]}")
+    duplicate_status, duplicate_body = native_replace(
+        token, native_document_id, "native-replace.md", "# native v2\n")
+    check("native: replace-file reports identical content as a duplicate",
+          duplicate_status == 409
+          and (duplicate_body.get("code") or "") == "duplicate_file",
+          f"{duplicate_status} {json.dumps(duplicate_body)[:200]}")
 
     status, _, raw = request(
         "POST", APP + f"/api/v1/pixlab-workbench/projects/{PIXLAB_PROJECT}/sessions",

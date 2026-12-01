@@ -52,7 +52,43 @@ type handlerWorkbenchKnowledge struct {
 	tenantID     uint64
 	tenantInfoID uint64
 	documents    map[string]*types.Knowledge
+	kbDocuments  []*types.Knowledge
 	reparseCalls int
+	replaceCalls int
+	replaceID    string
+	replaceName  string
+	replaceMeta  map[string]string
+	replaceErr   error
+}
+
+func (s *handlerWorkbenchKnowledge) ReplaceKnowledgeFile(
+	_ context.Context,
+	id string,
+	_ *multipart.FileHeader,
+	customFileName string,
+	metadata map[string]string,
+) (*types.Knowledge, error) {
+	s.replaceCalls++
+	s.replaceID = id
+	s.replaceName = customFileName
+	s.replaceMeta = metadata
+	if s.replaceErr != nil {
+		return nil, s.replaceErr
+	}
+	document := s.documents[id]
+	if document == nil {
+		return nil, errors.New("knowledge not found")
+	}
+	cloned := *document
+	cloned.FileHash = "hash-v2"
+	cloned.ParseStatus = types.ParseStatusPending
+	return &cloned, nil
+}
+
+func (s *handlerWorkbenchKnowledge) ListKnowledgeByKnowledgeBaseID(
+	_ context.Context, _ string,
+) ([]*types.Knowledge, error) {
+	return s.kbDocuments, nil
 }
 
 func (s *handlerWorkbenchKnowledge) ReparseKnowledge(
@@ -819,4 +855,294 @@ func multipartUploadRequest(
 	request := httptest.NewRequest(http.MethodPost, target, &body)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 	return request
+}
+
+// ---- in-place document update -------------------------------------------
+
+func replaceFileWorkbenchDocument(uploader string) *types.Knowledge {
+	return &types.Knowledge{
+		ID: "doc-1", TenantID: 10000, KnowledgeBaseID: "kb-p", Type: "file",
+		Title: "spec.md", FileName: "spec.md", FolderPath: "specs",
+		FileHash: "hash-v1", FileSize: 1024,
+		ParseStatus: types.ParseStatusCompleted,
+		Metadata: types.JSON(`{"pixlab_uploader_user_id":"` + uploader +
+			`","workbench_uploader_user_id":"` + uploader + `"}`),
+	}
+}
+
+func TestPixLabWorkbenchReplaceRejectsOtherPeoplesDocumentWithoutGrant(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-1": replaceFileWorkbenchDocument("someone-else")}
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file",
+		fixture.handler.AuthenticateProject(), fixture.handler.ReplaceDocument,
+	)
+
+	request := multipartUploadRequest(t, "/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-1/replace-file",
+		"file", "spec-v2.md", "spec.md")
+	copyRequest := authenticatedWorkbenchRequest(t, fixture, http.MethodPost, request.URL.String(), request.Body)
+	copyRequest.Header.Set("Content-Type", request.Header.Get("Content-Type"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, copyRequest)
+
+	require.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "DOCUMENT_UPDATE_FORBIDDEN")
+	require.Zero(t, fixture.knowledge.replaceCalls,
+		"upload permission alone must not overwrite another uploader's document")
+}
+
+func TestPixLabWorkbenchReplaceAllowsGrantedPrincipalAndKeepsIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-1": replaceFileWorkbenchDocument("someone-else")}
+	principal := fixture.principalClient.principal
+	principal.Capabilities = append(principal.Capabilities, types.PixLabCapabilityDocumentUpdate)
+	fixture.principalClient.principal = principal
+
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file",
+		fixture.handler.AuthenticateProject(), fixture.handler.ReplaceDocument,
+	)
+	request := multipartUploadRequest(t, "/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-1/replace-file",
+		"file", "spec-v2.md", "spec.md")
+	copyRequest := authenticatedWorkbenchRequest(t, fixture, http.MethodPost, request.URL.String(), request.Body)
+	copyRequest.Header.Set("Content-Type", request.Header.Get("Content-Type"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, copyRequest)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), `"id":"doc-1"`, "the document id must survive the update")
+	require.Contains(t, response.Body.String(), `"changed":true`)
+	require.Equal(t, 1, fixture.knowledge.replaceCalls)
+	require.Equal(t, "doc-1", fixture.knowledge.replaceID)
+	require.Equal(t, "spec.md", fixture.knowledge.replaceName, "an in-place update keeps the stored name by default")
+	// Host-controlled ownership metadata is rewritten from the session, never
+	// from the client body.
+	require.Equal(t, "pixlab-user", fixture.knowledge.replaceMeta[types.WorkbenchMetadataUploaderUserID])
+	require.Equal(t, "pixlab-user", fixture.knowledge.replaceMeta[types.LegacyPixLabMetadataUploaderUserID])
+	require.Equal(t, "PROJECT_P", fixture.knowledge.replaceMeta[types.WorkbenchMetadataProjectCode])
+	require.Equal(t, "pixlab", fixture.knowledge.replaceMeta[types.WorkbenchMetadataSource])
+	// The previous owner is preserved for traceability.
+	require.Equal(t, "someone-else", fixture.knowledge.replaceMeta[types.WorkbenchMetadataOriginalUploaderUserID])
+}
+
+func TestPixLabWorkbenchReplaceAcceptsOwnDocument(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-1": replaceFileWorkbenchDocument("pixlab-user")}
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file",
+		fixture.handler.AuthenticateProject(), fixture.handler.ReplaceDocument,
+	)
+	request := multipartUploadRequest(t, "/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-1/replace-file",
+		"file", "spec-v2.md", "specs/spec.md")
+	copyRequest := authenticatedWorkbenchRequest(t, fixture, http.MethodPost, request.URL.String(), request.Body)
+	copyRequest.Header.Set("Content-Type", request.Header.Get("Content-Type"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, copyRequest)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, "specs/spec.md", fixture.knowledge.replaceName)
+}
+
+func TestPixLabWorkbenchReplaceHidesDocumentsFromOtherProjects(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	other := replaceFileWorkbenchDocument("pixlab-user")
+	other.KnowledgeBaseID = "kb-q"
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-q": other}
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file",
+		fixture.handler.AuthenticateProject(), fixture.handler.ReplaceDocument,
+	)
+	request := multipartUploadRequest(t, "/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-q/replace-file",
+		"file", "spec-v2.md", "spec.md")
+	copyRequest := authenticatedWorkbenchRequest(t, fixture, http.MethodPost, request.URL.String(), request.Body)
+	copyRequest.Header.Set("Content-Type", request.Header.Get("Content-Type"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, copyRequest)
+
+	require.Equal(t, http.StatusNotFound, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "DOCUMENT_NOT_FOUND")
+	require.Zero(t, fixture.knowledge.replaceCalls)
+}
+
+func TestPixLabWorkbenchReplaceRejectsStaleExpectedHash(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-1": replaceFileWorkbenchDocument("pixlab-user")}
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file",
+		fixture.handler.AuthenticateProject(), fixture.handler.ReplaceDocument,
+	)
+	request := multipartUploadRequest(t, "/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-1/replace-file",
+		"file", "spec-v2.md", "spec.md")
+	// Add the stale precondition the dialog sends when it opened a while ago.
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", `form-data; name="file"; filename="spec-v2.md"`)
+	header.Set("Content-Type", "text/plain")
+	part, err := writer.CreatePart(header)
+	require.NoError(t, err)
+	_, err = part.Write([]byte("new content"))
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteField("expected_file_hash", "hash-stale"))
+	require.NoError(t, writer.Close())
+	copyRequest := authenticatedWorkbenchRequest(t, fixture, http.MethodPost, request.URL.String(), body)
+	copyRequest.Header.Set("Content-Type", writer.FormDataContentType())
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, copyRequest)
+
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "UPDATE_CONFLICT")
+	require.Zero(t, fixture.knowledge.replaceCalls)
+}
+
+func TestPixLabWorkbenchReplaceReportsUnchangedContentAsSuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	document := replaceFileWorkbenchDocument("pixlab-user")
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-1": document}
+	fixture.knowledge.replaceErr = types.NewDuplicateFileError(document)
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file",
+		fixture.handler.AuthenticateProject(), fixture.handler.ReplaceDocument,
+	)
+	request := multipartUploadRequest(t, "/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-1/replace-file",
+		"file", "spec.md", "spec.md")
+	copyRequest := authenticatedWorkbenchRequest(t, fixture, http.MethodPost, request.URL.String(), request.Body)
+	copyRequest.Header.Set("Content-Type", request.Header.Get("Content-Type"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, copyRequest)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), `"changed":false`)
+}
+
+func TestPixLabWorkbenchDocumentDTOExposesUpdateCapability(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	principal := types.PixLabPrincipal{
+		UserID: "user-a", ProjectCode: "PROJECT_P",
+		Capabilities: []string{types.PixLabCapabilityRead, types.PixLabCapabilityUpload},
+	}
+	own := replaceFileWorkbenchDocument("user-a")
+	require.True(t, newPixLabDocumentView(own, principal).CanUpdate)
+	foreign := replaceFileWorkbenchDocument("user-b")
+	require.False(t, newPixLabDocumentView(foreign, principal).CanUpdate)
+
+	principal.Capabilities = append(principal.Capabilities, types.PixLabCapabilityDocumentUpdate)
+	require.True(t, newPixLabDocumentView(foreign, principal).CanUpdate)
+	// A manual document has no source file to replace.
+	manual := replaceFileWorkbenchDocument("user-a")
+	manual.Type = "manual"
+	require.False(t, newPixLabDocumentView(manual, principal).CanUpdate)
+}
+
+func TestPixLabWorkbenchUploadPlanClassifiesBeforeUpload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	fixture.knowledge.kbDocuments = []*types.Knowledge{
+		{
+			ID: "doc-1", KnowledgeBaseID: "kb-p", Type: "file", FileName: "spec.md",
+			FolderPath: "specs", FileHash: "hash-same", FileSize: 1024,
+			Metadata: types.JSON(`{"workbench_uploader_user_id":"pixlab-user"}`),
+		},
+	}
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/upload-plan",
+		fixture.handler.AuthenticateProject(), fixture.handler.PlanDocumentUploads,
+	)
+	payload := `{"files":[
+		{"client_id":"a","relative_path":"specs/new.md","size":10,"content_hash":"hash-new"},
+		{"client_id":"b","relative_path":"specs/spec.md","size":1024,"content_hash":"hash-same"},
+		{"client_id":"c","relative_path":"specs/spec.md","size":2048,"content_hash":"hash-changed"}
+	]}`
+	request := authenticatedWorkbenchRequest(t, fixture, http.MethodPost,
+		"/api/v1/pixlab-workbench/projects/PROJECT_P/documents/upload-plan", bytes.NewBufferString(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	body := response.Body.String()
+	require.Contains(t, body, `"action":"create"`)
+	require.Contains(t, body, `"action":"unchanged"`)
+	require.Contains(t, body, `"action":"replace"`)
+	require.Contains(t, body, `"can_replace":true`)
+}
+
+func TestPixLabWorkbenchUploadPlanRequiresUploadCapability(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	principal := fixture.principalClient.principal
+	principal.Capabilities = []string{types.PixLabCapabilityRead}
+	fixture.principalClient.principal = principal
+	router := gin.New()
+	router.POST(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/upload-plan",
+		fixture.handler.AuthenticateProject(), fixture.handler.PlanDocumentUploads,
+	)
+	payload := `{"files":[{"client_id":"a","relative_path":"specs/new.md"}]}`
+	request := authenticatedWorkbenchRequest(t, fixture, http.MethodPost,
+		"/api/v1/pixlab-workbench/projects/PROJECT_P/documents/upload-plan", bytes.NewBufferString(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+}
+
+type handlerAuditStub struct {
+	interfaces.AuditLogService
+	rows []*types.AuditLog
+}
+
+func (s *handlerAuditStub) List(
+	_ context.Context, _ uint64, _ *interfaces.AuditLogQuery,
+) ([]*types.AuditLog, error) {
+	return s.rows, nil
+}
+
+func TestPixLabWorkbenchDocumentUpdatesStayScopedToTheDocument(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fixture := newWorkbenchHandlerFixture(t)
+	fixture.knowledge.documents = map[string]*types.Knowledge{"doc-1": replaceFileWorkbenchDocument("pixlab-user")}
+	fixture.handler.audit = &handlerAuditStub{rows: []*types.AuditLog{
+		{
+			ID: 7, Action: types.AuditActionKnowledgeFileReplaced, TargetID: "doc-1",
+			ActorUserID: "pixlab:user-a", Outcome: types.AuditOutcomeAccepted,
+			CreatedAt: time.Now(),
+			Details: types.JSON(`{"changed":true,"host":"pixlab","project_code":"PROJECT_P",` +
+				`"previous_file_hash":"hash-v1","new_file_hash":"hash-v2","previous_file_size":1024,"file_size":2048}`),
+		},
+		{
+			ID: 8, Action: types.AuditActionKnowledgeFileReplaced, TargetID: "doc-other",
+			ActorUserID: "pixlab:user-b", Outcome: types.AuditOutcomeAccepted, CreatedAt: time.Now(),
+			Details: types.JSON(`{"changed":true}`),
+		},
+	}}
+	router := gin.New()
+	router.GET(
+		"/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/updates",
+		fixture.handler.AuthenticateProject(), fixture.handler.DocumentUpdates,
+	)
+	request := authenticatedWorkbenchRequest(t, fixture, http.MethodGet,
+		"/api/v1/pixlab-workbench/projects/PROJECT_P/documents/doc-1/updates", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	body := response.Body.String()
+	require.Contains(t, body, `"host":"pixlab"`)
+	require.Contains(t, body, `"previous_file_hash":"hash-v1"`)
+	require.NotContains(t, body, "doc-other", "another document's update history must not leak")
 }

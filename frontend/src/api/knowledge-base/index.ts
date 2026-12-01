@@ -10,11 +10,15 @@ import {
   getDocumentStatuses,
   getProjectChunk,
   listDocumentChunks,
+  listDocumentUpdates as listWorkbenchDocumentUpdates,
   listDocuments,
   listFolders,
+  planDocumentUploads,
   reparseDocument,
+  replaceDocument,
   uploadDocument,
   type WorkbenchDocument,
+  type WorkbenchUploadPlanItem,
 } from '@/pixlab-workbench/api';
 import { withKnowledgeReadContext, type KnowledgeReadOptions } from './knowledgeReadOptions';
 export type { KnowledgeReadOptions } from './knowledgeReadOptions';
@@ -1058,5 +1062,276 @@ export function batchReparseKnowledge(kbId: string, ids: string[], processConfig
     kb_id: kbId,
     ids,
     process_config: processConfig,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// In-place document update + upload conflict preflight.
+//
+// Both work in the open WeKnora mode and inside a host embedding. The facade is
+// the only place that knows which transport to use; callers always speak the
+// same vocabulary, and the server runs one replacement implementation for both.
+// ---------------------------------------------------------------------------
+
+export type UploadPlanAction = 'create' | 'replace' | 'unchanged' | 'ambiguous'
+
+/**
+ * How a verdict was established. `hash` means the client's MD5 matched the
+ * stored digest; `hash_missing` means it could not read the file; `no_match`
+ * means nothing with that path exists yet.
+ */
+export type UploadPlanVerification = 'hash' | 'hash_missing' | 'hash_size_conflict' | 'no_match'
+
+export interface UploadPlanEntry {
+  clientId: string
+  /** Folder-qualified path, e.g. "specs/api.md". */
+  relativePath: string
+  size: number
+  /** MD5 of the file bytes, '' when unreadable. */
+  contentHash: string
+}
+
+export interface UploadPlanCandidate {
+  id: string
+  fileName: string
+  folderPath: string
+  fileHash?: string
+  fileSize: number
+  updatedAt?: string
+}
+
+export interface UploadPlanItem {
+  clientId: string
+  relativePath: string
+  fileName: string
+  folderPath: string
+  action: UploadPlanAction
+  reason?: string
+  verification: UploadPlanVerification
+  sizeMatches: boolean
+  /** Target document for replace/unchanged verdicts. */
+  documentId?: string
+  documentFileHash?: string
+  canReplace?: boolean
+  candidates: UploadPlanCandidate[]
+}
+
+export interface UploadPlan {
+  items: UploadPlanItem[]
+  counts: Record<UploadPlanAction, number>
+  /** Whether the host granted document:update for this session. */
+  documentUpdateGranted: boolean
+}
+
+function mapWorkbenchPlanItem(item: WorkbenchUploadPlanItem): UploadPlanItem {
+  const candidates: UploadPlanCandidate[] = (item.candidates || []).map(candidate => ({
+    id: candidate.id,
+    fileName: candidate.file_name,
+    folderPath: candidate.folder_path,
+    fileHash: candidate.file_hash,
+    fileSize: candidate.file_size,
+    updatedAt: candidate.updated_at,
+  }))
+  return {
+    clientId: item.client_id,
+    relativePath: item.relative_path,
+    fileName: item.file_name,
+    folderPath: item.folder_path,
+    action: item.action,
+    reason: item.reason,
+    verification: item.verification,
+    sizeMatches: item.size_matches,
+    documentId: item.document?.id,
+    documentFileHash: item.document?.file_hash,
+    canReplace: item.can_replace,
+    candidates,
+  }
+}
+
+function emptyPlanCounts(): Record<UploadPlanAction, number> {
+  return { create: 0, replace: 0, unchanged: 0, ambiguous: 0 }
+}
+
+/**
+ * Classify a batch before uploading anything: which files are new, which update
+ * an existing document in place, which are unchanged and can be skipped, and
+ * which match several documents and therefore need an explicit choice.
+ */
+export async function planKnowledgeUploads(
+  kbId: string,
+  entries: UploadPlanEntry[],
+): Promise<UploadPlan> {
+  if (entries.length === 0) {
+    return { items: [], counts: emptyPlanCounts(), documentUpdateGranted: false }
+  }
+  const project = getActiveProjectContext();
+  if (project && isActiveProjectKnowledgeBase(kbId)) {
+    const plan = await planDocumentUploads(
+      project.project_code,
+      entries.map(entry => ({
+        client_id: entry.clientId,
+        relative_path: entry.relativePath,
+        size: entry.size,
+        content_hash: entry.contentHash,
+      })),
+    );
+    return {
+      items: (plan.items || []).map(mapWorkbenchPlanItem),
+      counts: { ...emptyPlanCounts(), ...plan.counts },
+      documentUpdateGranted: Boolean(plan.document_update_granted),
+    };
+  }
+
+  const response: any = await post(`/api/v1/knowledge-bases/${kbId}/knowledge/upload-plan`, {
+    files: entries.map(entry => ({
+      client_id: entry.clientId,
+      relative_path: entry.relativePath,
+      size: entry.size,
+      content_hash: entry.contentHash,
+    })),
+  });
+  const items: UploadPlanItem[] = ((response?.data?.items || []) as any[]).map(item => ({
+    clientId: String(item.client_id || ''),
+    relativePath: String(item.relative_path || ''),
+    fileName: String(item.file_name || ''),
+    folderPath: String(item.folder_path || ''),
+    action: (item.action || 'create') as UploadPlanAction,
+    reason: item.reason,
+    verification: (item.verification || 'no_match') as UploadPlanVerification,
+    sizeMatches: item.size_matches !== false,
+    documentId: item.document_id,
+    documentFileHash: item.document_file_hash,
+    canReplace: item.document_id ? true : undefined,
+    candidates: ((item.candidates || []) as any[]).map(candidate => ({
+      id: String(candidate.id || ''),
+      fileName: String(candidate.file_name || ''),
+      folderPath: String(candidate.folder_path || ''),
+      fileHash: candidate.file_hash,
+      fileSize: Number(candidate.file_size || 0),
+      updatedAt: candidate.updated_at,
+    })),
+  }));
+  return {
+    items,
+    counts: { ...emptyPlanCounts(), ...(response?.data?.counts || {}) },
+    documentUpdateGranted: true,
+  };
+}
+
+export interface ReplaceKnowledgeFileOptions {
+  /** Optional rename/relocation; a bare name keeps the current folder. */
+  fileName?: string
+  /** File hash the caller saw when the dialog opened, for concurrency safety. */
+  expectedFileHash?: string
+  metadata?: Record<string, string>
+  onProgress?: (event: any) => void
+  signal?: AbortSignal
+}
+
+/**
+ * Replace a document's source file in place. Keeps the knowledge id, folder,
+ * tags and business links, then re-parses; `changed: false` means the content
+ * was already identical and nothing was re-indexed.
+ */
+export async function replaceKnowledgeFile(
+  knowledgeId: string,
+  options: ReplaceKnowledgeFileOptions & { file: File },
+): Promise<{ success: true; data: any; changed: boolean }> {
+  const project = getActiveProjectContext();
+  if (project) {
+    const result = await replaceDocument(project.project_code, knowledgeId, options.file, {
+      fileName: options.fileName,
+      expectedFileHash: options.expectedFileHash,
+      metadata: options.metadata,
+    });
+    return {
+      success: true,
+      data: mapWorkbenchDocument(result.document, project.knowledge_base.id),
+      changed: result.changed,
+    };
+  }
+
+  const formData = new FormData();
+  formData.append('file', options.file);
+  if (options.fileName) formData.append('fileName', options.fileName);
+  if (options.expectedFileHash) formData.append('expected_file_hash', options.expectedFileHash);
+  if (options.metadata) formData.append('metadata', JSON.stringify(options.metadata));
+  const response: any = await postUpload(
+    `/api/v1/knowledge/${encodeURIComponent(knowledgeId)}/replace-file`,
+    formData,
+    options.onProgress,
+    { signal: options.signal },
+  );
+  return { success: true, data: response?.data, changed: response?.changed !== false };
+}
+
+export interface KnowledgeUpdateRecord {
+  id: number
+  createdAt: string
+  actor: string
+  outcome: string
+  changed: boolean
+  host?: string
+  projectCode?: string
+  previousFileHash?: string
+  fileHash?: string
+  previousFileSize?: number
+  fileSize?: number
+  error?: string
+}
+
+/**
+ * Update history of one document, newest first.
+ *
+ * Both modes read the same audit action; the embedded mode uses its scoped
+ * endpoint (which cannot list another project), the open mode reuses the
+ * knowledge-base activity feed and filters it down to this document.
+ */
+export async function listDocumentUpdateRecords(
+  kbId: string,
+  knowledgeId: string,
+  limit = 20,
+): Promise<KnowledgeUpdateRecord[]> {
+  const project = getActiveProjectContext();
+  if (project && isActiveProjectKnowledgeBase(kbId)) {
+    const result = await listWorkbenchDocumentUpdates(project.project_code, knowledgeId, limit);
+    return (result.updates || []).map(update => ({
+      id: update.id,
+      createdAt: update.created_at,
+      actor: update.actor || '',
+      outcome: update.outcome,
+      changed: update.changed,
+      host: update.host,
+      projectCode: update.project_code,
+      previousFileHash: update.previous_file_hash,
+      fileHash: update.file_hash,
+      previousFileSize: update.previous_file_size,
+      fileSize: update.file_size,
+      error: update.error,
+    }));
+  }
+  const response = await listKnowledgeBaseActivity(kbId, {
+    action: 'knowledge.file_replaced',
+    limit: Math.min(100, Math.max(limit, 20)),
+  });
+  const rows = (response.data || []).filter(row => String(row.target_id || '') === knowledgeId);
+  return rows.map(row => {
+    const details = (typeof row.details === 'object' && row.details !== null
+      ? row.details
+      : {}) as Record<string, any>;
+    return {
+      id: row.id,
+      createdAt: row.created_at,
+      actor: row.actor_user_id || '',
+      outcome: String(row.outcome || ''),
+      changed: details.changed === true,
+      host: details.host,
+      projectCode: details.project_code,
+      previousFileHash: details.previous_file_hash,
+      fileHash: details.new_file_hash,
+      previousFileSize: typeof details.previous_file_size === 'number' ? details.previous_file_size : undefined,
+      fileSize: typeof details.file_size === 'number' ? details.file_size : undefined,
+      error: details.error,
+    };
   });
 }

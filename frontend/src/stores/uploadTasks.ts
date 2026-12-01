@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { batchQueryKnowledge, uploadKnowledgeFile } from '@/api/knowledge-base/index'
+import { batchQueryKnowledge, replaceKnowledgeFile, uploadKnowledgeFile } from '@/api/knowledge-base/index'
 import { useAuthStore } from './auth'
 import type { KnowledgeStatusRow } from './uploadQueue'
 import { createUploadTasks } from './uploadTasksCore'
@@ -13,24 +13,41 @@ export type { EnqueueUploadsInput } from './uploadTasksCore'
  * the knowledge base page so uploads keep going, and stay visible, when the
  * user navigates elsewhere in the app. Behaviour is in uploadTasksCore.ts and
  * uploadQueue.ts; this file only connects it to the API and the page.
+ *
+ * In-place updates ride the same queue: a payload carrying `replaceTargetId`
+ * calls the replace API and keeps the existing knowledge id, so the panel's
+ * phases, cancel/retry and parse polling work for updates without a second
+ * progress surface.
  */
 export const useUploadTasksStore = defineStore('uploadTasks', () => {
   const auth = useAuthStore()
 
   return createUploadTasks({
-    upload: (batch, payload, onProgress, signal) => uploadKnowledgeFile(
-      batch.kbId,
-      {
-        file: payload.file,
-        fileName: payload.fileName,
-        tag_ids: batch.tagIds,
-        process_config: batch.processConfig,
-      },
-      (event: { loaded?: number; total?: number; progress?: number }) => {
+    upload: (batch, payload, onProgress, signal) => {
+      const progress = (event: { loaded?: number; total?: number; progress?: number }) => {
         onProgress(event.progress ?? (event.total ? (event.loaded ?? 0) / event.total : 0))
-      },
-      { signal },
-    ),
+      }
+      if (payload.replaceTargetId) {
+        return replaceKnowledgeFile(payload.replaceTargetId, {
+          file: payload.file,
+          fileName: payload.fileName,
+          expectedFileHash: payload.expectedFileHash,
+          onProgress: progress,
+          signal,
+        })
+      }
+      return uploadKnowledgeFile(
+        batch.kbId,
+        {
+          file: payload.file,
+          fileName: payload.fileName,
+          tag_ids: batch.tagIds,
+          process_config: batch.processConfig,
+        },
+        progress,
+        { signal },
+      )
+    },
     queryStatus: async (kbId, knowledgeIds) => {
       const query = knowledgeIds.map(id => `ids=${encodeURIComponent(id)}`).join('&')
       try {

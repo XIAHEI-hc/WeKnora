@@ -36,6 +36,9 @@ interface KnowledgeCard {
   file_size?: number | string;
   channel?: string;
   can_reparse?: boolean;
+  /** Server verdict: this principal may replace the stored file. */
+  can_update?: boolean;
+  file_hash?: string;
 }
 
 const props = defineProps<{
@@ -46,6 +49,8 @@ const props = defineProps<{
   canEdit: boolean;
   canDownload: boolean;
   canMutateKnowledge: boolean;
+  /** Whether this session may replace document files in this knowledge base. */
+  canUpdateKnowledge?: boolean;
   restrictedProject?: boolean;
   traceAvailableById: Record<string, boolean>;
   /** Every folder of the knowledge base, for the "move to folder" picker. */
@@ -74,7 +79,7 @@ const emit = defineEmits<{
   (e: 'open', item: KnowledgeCard): void;
   (e: 'toggle-checkbox', id: string, checked: boolean, ctx?: { e?: Event }): void;
   (e: 'menu-visible-change', visible: boolean, item: KnowledgeCard): void;
-  (e: 'action', action: 'download' | 'edit' | 'view-trace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'batch-manage' | 'delete', item: KnowledgeCard): void;
+  (e: 'action', action: 'download' | 'edit' | 'replace' | 'view-trace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'batch-manage' | 'delete', item: KnowledgeCard): void;
   (e: 'tags-changed', payload?: { deletedTagId?: string }): void;
   (e: 'open-folder', path: string): void;
   (e: 'move-to-folder', item: KnowledgeCard, folderPath: string): void;
@@ -126,7 +131,8 @@ const isTraceMenuVisible = (item: KnowledgeCard): boolean => {
 };
 
 const canShowActionMenu = (item: KnowledgeCard): boolean =>
-  props.canEdit || Boolean(item.can_reparse) || isTraceMenuVisible(item);
+  props.canEdit || Boolean(item.can_reparse) || Boolean(item.can_update) ||
+  Boolean(props.canUpdateKnowledge) || isTraceMenuVisible(item);
 
 const inFlightCardStatusText = (item: KnowledgeCard): string => {
   const stall = shownStall(item.stall_state, item.stalled_minutes);
@@ -324,7 +330,7 @@ const editTags = (item: KnowledgeCard) => {
 };
 
 // --- Action handlers ---
-const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'batch-manage' | 'delete', item: KnowledgeCard) => {
+const handleAction = (action: 'download' | 'edit' | 'replace' | 'view-trace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'batch-manage' | 'delete', item: KnowledgeCard) => {
   // The folder picker opens inside this same popup, so keep the menu open.
   if (action === 'move-folder') {
     folderPickerItemId.value = item.id;
@@ -440,11 +446,13 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
                   :can-download="canDownload"
                   :can-mutate-knowledge="canMutateKnowledge"
                   :can-reparse="canEdit || Boolean(item.can_reparse)"
+                  :can-update-knowledge="Boolean(canUpdateKnowledge)"
                   :restricted-project="restrictedProject"
                   :trace-visible="isTraceMenuVisible(item)"
                   :folders-available="Boolean(folderOptions?.length)"
                   @download="handleAction('download', item)"
                   @edit="handleAction('edit', item)"
+                  @replace="handleAction('replace', item)"
                   @view-trace="handleAction('view-trace', item)"
                   @reparse="handleAction('reparse', item)"
                   @cancel-parse="handleAction('cancel-parse', item)"

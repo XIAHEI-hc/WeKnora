@@ -12,7 +12,8 @@
 | 左侧菜单 | `components/menu.vue` | 仅显示当前项目 KB、新对话和当前用户的项目会话 |
 | 知识库详情 | `views/knowledge/KnowledgeBase.vue` | KB ID 来自只读项目上下文；数据走受限 transport |
 | 目录与上传 | `KbFolderTree.vue`、`KbUploadSourceDropdown.vue`、`UploadTasksPanel.vue` | 保留目录相对路径；项目成员按 `upload` capability 上传 |
-| 文档列表 | `DocumentCardView.vue`、`DocumentListView.vue`、`DocumentActionMenu.vue` | 只显示受限 API 真正支持的处理轨迹和条件重试 |
+| 文档列表 | `DocumentCardView.vue`、`DocumentListView.vue`、`DocumentActionMenu.vue` | 只显示受限 API 真正支持的处理轨迹、条件重试和条件更新入口 |
+| 文档更新 | `DocumentReplaceDialog.vue`、`DocumentUploadPlanDialog.vue` | 原位替换源文件、批量冲突确认；服务端 `can_update` 决定入口是否显示 |
 | 文档详情 | `doc-content.vue`、`knowledge-processing-timeline.vue` | 详情、chunk、轨迹和原文均使用项目 API |
 | 新对话 | `views/creatChat/creatChat.vue` | 服务端固定绑定 Agent 和 KB |
 | 对话页面 | `views/chat/index.vue`、`Input-field.vue`、`botmsg.vue` | Cookie/CSRF SSE transport；上滚分页恢复完整历史 |
@@ -20,7 +21,7 @@
 
 `frontend/src/pixlab-workbench/` 只包含启动、路由、上下文、bridge、受限 API transport 和 DTO 适配，不复制上述业务页面。
 
-## 21 项能力矩阵
+## 25 项能力矩阵
 
 | # | 原生界面操作 | 状态 | 受限接口或部署路径 | 约束与证据 |
 |---:|---|---|---|---|
@@ -45,21 +46,33 @@
 | 19 | Wiki/FAQ/图库/Agent 设置 | 隐藏/按类型受限 | 无通用项目管理接口 | 普通文档 KB 只显示文档；设置、跨 KB、租户、Agent/MCP/工具入口不注册或不渲染 |
 | 20 | 宿主生产页面路由 | 已实现 | `/weknora-workbench/` | 每个宿主精确代理到 WeKnora frontend；子路由回退由 workbench bundle 处理 |
 | 21 | 宿主生产 API 路由 | 已实现（兼容路径） | `/api/v1/pixlab-workbench/` | 每个宿主精确代理到 WeKnora app；关闭 buffering；不代理普通 `/api/v1/*`；路径名保留 PixLab 仅为兼容 |
+| 22 | 文档原位更新 | 已实现 | `POST /projects/:p/documents/:id/replace-file` | 复用官方 `ReplaceKnowledgeFile`：保留文档 ID、目录、标签与引用，清理旧 chunk/向量/图谱后自动重新解析；`upload` 仅限本人文档 |
+| 23 | 更新授权 | 已实现 | capability `document:update` | 覆盖他人文档必须由宿主显式授予；跨项目/跨知识库返回 404；服务端逐请求校验，不依赖前端隐藏 |
+| 24 | 批量上传冲突检测 | 已实现 | `POST /projects/:p/documents/upload-plan` | 按目录 + 文件名 + 内容 MD5 分类为新增/原位更新/未变化/需确认；歧义必须选择目标，未变化不上传不解析 |
+| 25 | 更新记录 | 已实现 | `GET /projects/:p/documents/:id/updates`、`knowledge.file_replaced` | 记录时间、操作者、宿主、项目、新旧 Hash/大小、结果；查看历史文件版本与回滚不在本阶段 |
 
 ## 项目模式隐藏控件
 
 项目模式不会渲染或不会注册以下能力：租户切换、全局知识库列表、设置、邀请、命令面板、全局搜索、Agent 创建/切换、模型选择、Web 搜索、跨 KB `@`、聊天附件、MCP、工具、沙箱、知识库删除/设置、文档下载/删除/移动/重命名/标签/批量操作、手工文档、URL 导入和空目录创建。
+
+“更新文档”是唯一新增写入口：它只在服务端给出 `can_update=true` 时出现在操作菜单里（本人
+上传，或宿主授予 `document:update`），批量上传也会先经过服务端冲突预检，因此不存在“菜单
+隐藏但接口可用”的落差。文档删除/移动/重命名/标签/批量操作仍不开放。
 
 隐藏这些控件不是视觉裁剪，而是因为项目受限 API 没有相应授权语义。普通 WeKnora SPA 继续使用原有 JWT API 和完整功能，不受项目模式限制。
 
 ## 授权与隔离证据
 
 - `internal/application/service/pixlab_workbench_test.go`：项目、CSRF、绑定版本、read capability、CSRF 旋转和 Redis TTL。
-- `internal/handler/pixlab_workbench_test.go`：上传路径、可信元数据、跨用户/跨项目会话、删除/停止、跨 KB 文档/preview/chunk、重试所有权/状态和缺失/错误 CSRF。
+- `internal/application/service/document_replace_test.go`：原位更新保留 ID、更新审计内容、未变化幂等、前置哈希冲突、进程内与 Redis 双实例并发锁、审计失败不影响替换、上传预检分类（新增/更新/未变化/歧义/大小写歧义/删除中）。
+- `internal/handler/pixlab_workbench_test.go`：上传路径、可信元数据、跨用户/跨项目会话、删除/停止、跨 KB 文档/preview/chunk、重试所有权/状态、缺失/错误 CSRF，以及更新权限（无 `document:update` 拒绝覆盖他人文档）、跨项目 404、过期前置哈希 409、未变化返回 `changed:false`、更新记录按文档过滤。
 - `internal/handler/session/authorization_lifetime_test.go`：项目宿主撤权信号会取消后台问答；普通 WeKnora 请求不受影响。
+- `frontend/src/utils/md5.test.ts`：与服务端一致的 MD5 分块计算与已知测试向量。
+- `frontend/src/views/knowledge/documentUpdate.test.ts`：冲突确认行的选择规则（未变化不勾选、无权限降级为新增、歧义未选择即跳过）。
 - `frontend/src/pixlab-workbench/*.test.ts`：受限 transport、Cookie/CSRF、SSE、nonce 和路由 allowlist。
 - `frontend/src/composables/pixlabChatHistory.test.ts`：消息游标、去重和终页判定。
 - `frontend/src/views/platform/projectDropPolicy.test.ts`：项目聊天禁附件拖放、项目 KB 仅在有上传能力时接收拖放。
+- `e2e/upstream-sync/run_e2e.py`：三模式端到端，含原位更新、幂等重放、前置哈希冲突、无授权 403、授权后 200、审计记录与跨项目 404。
 
 运行态 A/B/Q 验收必须使用同一宿主的两个用户和两个绑定到不同 KB 的项目：P 成员 A/B 共享文档但看不到彼此会话；Q 用户不能通过 P URL 读取 session、document、chunk 或 preview。还必须从另一宿主发起反向问题，确认不能检索 P 的专属资料。单元测试是合并门槛，不替代发布环境浏览器证据。
 
@@ -67,6 +80,8 @@
 
 - 空目录不持久化；只保留目录中已上传文件的相对路径。
 - 项目模式不开放 URL/手工文档上传、文档删除/移动/重命名/标签/批量/下载。
+- 文档更新只保留“当前版本”：不保存历史文件、不支持版本预览和回滚。文档 ID 不变不代表
+  有版本历史，版本管理需要独立模块另行设计。
 - 失败或取消文档只允许原上传者重试；其他项目成员仍可查看共享状态和处理轨迹。
 - Wiki、FAQ、图库只在后续补齐项目受限接口和产品权限规则后开放。
 - 项目聊天不开放模型、Web 搜索、Agent 切换、跨 KB 引用、附件、MCP、工具或沙箱。

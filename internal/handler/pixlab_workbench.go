@@ -42,12 +42,18 @@ type PixLabWorkbenchHandler struct {
 	chunks                           interfaces.ChunkService
 	sessionHandler                   *sessionhandler.Handler
 	spanRepo                         repository.KnowledgeSpanRepository
+	documents                        *appservice.DocumentReplaceService
+	audit                            interfaces.AuditLogService
 	streamAuthorizationCheckInterval time.Duration
 }
 
 func NewPixLabWorkbenchHandler(service *appservice.PixLabWorkbenchService) *PixLabWorkbenchHandler {
 	return &PixLabWorkbenchHandler{
-		service:                          service,
+		service: service,
+		// The focused constructor has no Redis or audit service; the shared
+		// replacement service still serializes updates per process, so the
+		// document tests exercise the same code path as production.
+		documents:                        appservice.NewDocumentReplaceService(service.KnowledgeService(), nil, nil),
 		streamAuthorizationCheckInterval: pixLabStreamAuthorizationCheckInterval,
 	}
 }
@@ -62,10 +68,15 @@ func NewPixLabWorkbenchHandlerWithDependencies(
 	chunks interfaces.ChunkService,
 	sessionHandler *sessionhandler.Handler,
 	spanRepo repository.KnowledgeSpanRepository,
+	documents *appservice.DocumentReplaceService,
+	audit interfaces.AuditLogService,
 ) *PixLabWorkbenchHandler {
+	if documents == nil {
+		documents = appservice.NewDocumentReplaceService(service.KnowledgeService(), nil, audit)
+	}
 	return &PixLabWorkbenchHandler{
 		service: service, wikiService: wikiService, sessions: sessions, messages: messages, chunks: chunks,
-		sessionHandler: sessionHandler, spanRepo: spanRepo,
+		sessionHandler: sessionHandler, spanRepo: spanRepo, documents: documents, audit: audit,
 		streamAuthorizationCheckInterval: pixLabStreamAuthorizationCheckInterval,
 	}
 }
@@ -654,8 +665,14 @@ func (h *PixLabWorkbenchHandler) UploadDocument(c *gin.Context) {
 			return
 		}
 	}
-	metadata["pixlab_project_code"] = binding.ProjectCode
-	metadata["pixlab_uploader_user_id"] = session.Principal.UserID
+	// Host-controlled ownership metadata. The neutral keys are the ones new code
+	// reads; the legacy pixlab_* keys keep pre-existing documents and older
+	// readers working, and are written for every host platform.
+	metadata[types.WorkbenchMetadataProjectCode] = binding.ProjectCode
+	metadata[types.WorkbenchMetadataUploaderUserID] = session.Principal.UserID
+	metadata[types.WorkbenchMetadataSource] = h.service.WorkbenchSource(binding.ProjectCode)
+	metadata[types.LegacyPixLabMetadataProjectCode] = binding.ProjectCode
+	metadata[types.LegacyPixLabMetadataUploaderUserID] = session.Principal.UserID
 	metadata["source_principal"] = h.service.WorkbenchUserID(session.Principal)
 
 	var processOverrides *types.KnowledgeProcessOverrides
@@ -708,7 +725,8 @@ func (h *PixLabWorkbenchHandler) ReparseDocument(c *gin.Context) {
 		return
 	}
 	metadata := document.GetMetadata()
-	if metadata["pixlab_uploader_user_id"] != session.Principal.UserID {
+	if metadata[types.LegacyPixLabMetadataUploaderUserID] != session.Principal.UserID &&
+		metadata[types.WorkbenchMetadataUploaderUserID] != session.Principal.UserID {
 		h.fail(c, appserviceError(http.StatusForbidden, "PROJECT_FORBIDDEN", "Only the uploader can retry this document", nil))
 		return
 	}
@@ -731,6 +749,332 @@ func (h *PixLabWorkbenchHandler) ReparseDocument(c *gin.Context) {
 		return
 	}
 	h.success(c, http.StatusAccepted, gin.H{"id": document.ID, "parse_status": document.ParseStatus})
+}
+
+// ReplaceDocument swaps the source file of a project document in place.
+//
+// It is the embedded-mode counterpart of POST /api/v1/knowledge/:id/replace-file
+// and delegates to the same DocumentReplaceService, so the file swap, chunk and
+// vector cleanup, reparse and stale-task invalidation happen exactly once.
+//
+// Authorization is stricter than upload: the caller must be able to update this
+// specific document (own upload, or the host granted document:update), and the
+// document must belong to the project's bound knowledge base. A document id from
+// another project therefore answers 404, never 403-with-existence.
+func (h *PixLabWorkbenchHandler) ReplaceDocument(c *gin.Context) {
+	session, binding, ok := h.scope(c)
+	if !ok {
+		return
+	}
+	if h.documents == nil {
+		h.fail(c, appserviceError(
+			http.StatusServiceUnavailable, "WEKNORA_ERROR", "Document replacement is unavailable", nil,
+		))
+		return
+	}
+	document, found := h.scopedDocument(c, binding)
+	if !found {
+		return
+	}
+	if !session.Principal.CanUpdateDocument(document) {
+		h.fail(c, appserviceError(
+			http.StatusForbidden,
+			"DOCUMENT_UPDATE_FORBIDDEN",
+			"You can only update documents you uploaded; ask the host for the "+
+				"document:update grant to replace someone else's document",
+			nil,
+		))
+		return
+	}
+
+	maxSizeMB := utils.GetMaxFileSizeMB()
+	maxSize := maxSizeMB * 1024 * 1024
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSize+1024*1024)
+	file, err := c.FormFile("file")
+	if err != nil {
+		h.fail(c, appserviceError(http.StatusBadRequest, "UPLOAD_FAILED", "File upload failed", err))
+		return
+	}
+	if file.Size > maxSize {
+		h.fail(c, appserviceError(
+			http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE",
+			fmt.Sprintf("File size cannot exceed %d MB", maxSizeMB), nil,
+		))
+		return
+	}
+
+	// Default to the stored name: an in-place update must not silently rename the
+	// document or move it out of its folder. Clients that intend to rename pass
+	// fileName explicitly.
+	customFileName := strings.TrimSpace(c.PostForm("fileName"))
+	if customFileName == "" {
+		customFileName = document.FileName
+	}
+	if err := validateWorkbenchRelativeFileName(customFileName); err != nil {
+		h.fail(c, appserviceError(
+			http.StatusBadRequest, "INVALID_FILE_NAME", "File name must be a safe relative path", err,
+		))
+		return
+	}
+	if err := appservice.ValidateJSONUploadContent(path.Base(customFileName), file); err != nil {
+		h.fail(c, err)
+		return
+	}
+	metadata := map[string]string{}
+	if raw := c.PostForm("metadata"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+			h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_METADATA", "Metadata must be a string map", err))
+			return
+		}
+	}
+	// Always override the host-controlled keys after merging client metadata, so
+	// a browser cannot reassign ownership or pretend to be another project.
+	metadata[types.WorkbenchMetadataProjectCode] = binding.ProjectCode
+	metadata[types.LegacyPixLabMetadataProjectCode] = binding.ProjectCode
+	metadata[types.WorkbenchMetadataUploaderUserID] = session.Principal.UserID
+	metadata[types.LegacyPixLabMetadataUploaderUserID] = session.Principal.UserID
+	metadata[types.WorkbenchMetadataSource] = h.service.WorkbenchSource(binding.ProjectCode)
+	metadata[types.WorkbenchMetadataFileReplacedAt] = time.Now().UTC().Format(time.RFC3339)
+	if previousOwner := types.WorkbenchDocumentUploaderUserID(document); previousOwner != "" &&
+		previousOwner != session.Principal.UserID {
+		if _, exists := document.GetMetadata()[types.WorkbenchMetadataOriginalUploaderUserID]; !exists {
+			metadata[types.WorkbenchMetadataOriginalUploaderUserID] = previousOwner
+		}
+	}
+
+	actor := appservice.DocumentReplaceActor{
+		Source:          h.service.WorkbenchSource(binding.ProjectCode),
+		ProjectCode:     binding.ProjectCode,
+		HostUserID:      session.Principal.UserID,
+		WorkbenchUserID: h.service.WorkbenchUserID(session.Principal),
+	}
+	if !documentCanBeUpdatedByOwnerOnly(document, session.Principal) {
+		actor.Capability = types.PixLabCapabilityDocumentUpdate
+	}
+	result, err := h.documents.Replace(c.Request.Context(), appservice.DocumentReplaceRequest{
+		KnowledgeID:             document.ID,
+		File:                    file,
+		CustomFileName:          customFileName,
+		Metadata:                metadata,
+		ExpectedFileHash:        strings.TrimSpace(c.PostForm("expected_file_hash")),
+		TreatUnchangedAsSuccess: true,
+		Actor:                   actor,
+		Origin:                  "workbench",
+	})
+	if err != nil {
+		h.fail(c, mapDocumentUpdateError(err))
+		return
+	}
+	h.success(c, http.StatusOK, gin.H{
+		"changed":            result.Changed,
+		"previous_file_hash": result.PreviousFileHash,
+		"document":           newPixLabDocumentView(result.Knowledge, session.Principal),
+	})
+}
+
+// documentCanBeUpdatedByOwnerOnly reports whether the principal's own upload
+// ownership alone authorizes this replacement (i.e. no document:update grant was
+// required), so the audit row can record which rule allowed the write.
+func documentCanBeUpdatedByOwnerOnly(document *types.Knowledge, principal types.PixLabPrincipal) bool {
+	if document == nil {
+		return false
+	}
+	ownerOnly := principal
+	ownerOnly.Capabilities = nil
+	for _, capability := range principal.Capabilities {
+		if capability != types.PixLabCapabilityDocumentUpdate {
+			ownerOnly.Capabilities = append(ownerOnly.Capabilities, capability)
+		}
+	}
+	return ownerOnly.CanUpdateDocument(document)
+}
+
+type pixLabUploadPlanRequest struct {
+	Files []appservice.UploadPlanEntry `json:"files" binding:"required"`
+}
+
+// PlanDocumentUploads classifies a batch upload before any bytes are sent, so
+// the browser can tell the user which files are new, which would replace an
+// existing document, which are unchanged, and which same-name documents are
+// ambiguous and must be resolved explicitly.
+func (h *PixLabWorkbenchHandler) PlanDocumentUploads(c *gin.Context) {
+	session, binding, ok := h.scope(c)
+	if !ok {
+		return
+	}
+	if !session.Principal.HasCapability(types.PixLabCapabilityUpload) {
+		h.fail(c, appserviceError(
+			http.StatusForbidden, "PROJECT_FORBIDDEN", "Principal cannot upload to this project", nil,
+		))
+		return
+	}
+	var request pixLabUploadPlanRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_REQUEST", "files is required", err))
+		return
+	}
+	if len(request.Files) == 0 || len(request.Files) > 200 {
+		h.fail(c, appserviceError(
+			http.StatusBadRequest, "INVALID_REQUEST",
+			"files must contain between 1 and 200 entries", nil,
+		))
+		return
+	}
+	seen := make(map[string]struct{}, len(request.Files))
+	for index := range request.Files {
+		entry := &request.Files[index]
+		entry.RelativePath = strings.TrimSpace(entry.RelativePath)
+		entry.ClientID = strings.TrimSpace(entry.ClientID)
+		entry.ContentHash = strings.ToLower(strings.TrimSpace(entry.ContentHash))
+		if entry.ClientID == "" || len(entry.ClientID) > 128 {
+			h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_REQUEST", "client_id is required", nil))
+			return
+		}
+		if _, duplicate := seen[entry.ClientID]; duplicate {
+			h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_REQUEST", "client_id must be unique", nil))
+			return
+		}
+		seen[entry.ClientID] = struct{}{}
+		if err := validateWorkbenchRelativeFileName(entry.RelativePath); err != nil {
+			h.fail(c, appserviceError(
+				http.StatusBadRequest, "INVALID_FILE_NAME", "File name must be a safe relative path", err,
+			))
+			return
+		}
+		if entry.Size < 0 {
+			h.fail(c, appserviceError(http.StatusBadRequest, "INVALID_REQUEST", "size must not be negative", nil))
+			return
+		}
+	}
+	plan, err := h.documents.PlanUploads(c.Request.Context(), binding.KnowledgeBaseID, request.Files)
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	items := make([]gin.H, 0, len(plan.Items))
+	for _, item := range plan.Items {
+		view := gin.H{
+			"client_id": item.ClientID, "relative_path": item.RelativePath,
+			"file_name": item.FileName, "folder_path": item.FolderPath,
+			"action": item.Action, "verification": item.Verification,
+			"size_matches": item.SizeMatches,
+		}
+		if item.Reason != "" {
+			view["reason"] = item.Reason
+		}
+		if item.Document != nil {
+			documentView := newPixLabDocumentView(item.Document, session.Principal)
+			view["document"] = documentView
+			view["can_replace"] = documentView.CanUpdate
+		}
+		if len(item.CandidateDocuments) > 0 {
+			candidates := make([]pixLabDocumentView, 0, len(item.CandidateDocuments))
+			for _, candidate := range item.CandidateDocuments {
+				candidates = append(candidates, newPixLabDocumentView(candidate, session.Principal))
+			}
+			view["candidates"] = candidates
+		}
+		items = append(items, view)
+	}
+	h.success(c, http.StatusOK, gin.H{
+		"items": items, "counts": plan.Counts(),
+		"document_update_granted": session.Principal.HasCapability(types.PixLabCapabilityDocumentUpdate),
+	})
+}
+
+type pixLabDocumentUpdateView struct {
+	ID        uint64    `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	Actor     string    `json:"actor,omitempty"`
+	Outcome   string    `json:"outcome"`
+	Changed   bool      `json:"changed"`
+	Host      string    `json:"host,omitempty"`
+	Project   string    `json:"project_code,omitempty"`
+	OldHash   string    `json:"previous_file_hash,omitempty"`
+	NewHash   string    `json:"file_hash,omitempty"`
+	OldSize   int64     `json:"previous_file_size,omitempty"`
+	NewSize   int64     `json:"file_size,omitempty"`
+	Error     string    `json:"error,omitempty"`
+}
+
+// DocumentUpdates lists the replacement audit rows of one project document.
+//
+// Records are scoped to the project's knowledge base first, then filtered to the
+// requested document, so a document id from another project returns an empty
+// history even if it coincidentally appears in the audit table.
+func (h *PixLabWorkbenchHandler) DocumentUpdates(c *gin.Context) {
+	_, binding, ok := h.scope(c)
+	if !ok {
+		return
+	}
+	if h.audit == nil {
+		h.fail(c, appserviceError(http.StatusServiceUnavailable, "WEKNORA_ERROR", "Update history is unavailable", nil))
+		return
+	}
+	document, found := h.scopedDocument(c, binding)
+	if !found {
+		return
+	}
+	limit := parseBoundedInt(c.Query("limit"), 20, 1, 50)
+	rows, err := h.audit.List(c.Request.Context(), binding.TenantID, &interfaces.AuditLogQuery{
+		Limit:     limit,
+		Action:    types.AuditActionKnowledgeFileReplaced,
+		ScopeType: "knowledge_base",
+		ScopeID:   binding.KnowledgeBaseID,
+	})
+	if err != nil {
+		h.fail(c, err)
+		return
+	}
+	updates := make([]pixLabDocumentUpdateView, 0, len(rows))
+	for _, row := range rows {
+		if row == nil || row.TargetID != document.ID {
+			continue
+		}
+		view := pixLabDocumentUpdateView{
+			ID: row.ID, CreatedAt: row.CreatedAt, Actor: row.ActorUserID, Outcome: string(row.Outcome),
+		}
+		details, _ := row.Details.Map()
+		view.Changed, _ = details["changed"].(bool)
+		view.Host, _ = details["host"].(string)
+		view.Project, _ = details["project_code"].(string)
+		view.OldHash, _ = details["previous_file_hash"].(string)
+		view.NewHash, _ = details["new_file_hash"].(string)
+		view.OldSize = jsonInt64(details["previous_file_size"])
+		view.NewSize = jsonInt64(details["file_size"])
+		view.Error, _ = details["error"].(string)
+		updates = append(updates, view)
+	}
+	h.success(c, http.StatusOK, gin.H{"updates": updates})
+}
+
+func jsonInt64(value any) int64 {
+	switch typed := value.(type) {
+	case float64:
+		return int64(typed)
+	case int64:
+		return typed
+	case int:
+		return int64(typed)
+	case json.Number:
+		parsed, _ := typed.Int64()
+		return parsed
+	default:
+		return 0
+	}
+}
+
+// scopedDocument loads the :document_id path parameter and hides documents that
+// belong to another knowledge base (or do not exist) behind a 404.
+func (h *PixLabWorkbenchHandler) scopedDocument(
+	c *gin.Context, binding *types.PixLabProjectBinding,
+) (*types.Knowledge, bool) {
+	document, err := h.service.KnowledgeService().GetKnowledgeByID(c.Request.Context(), c.Param("document_id"))
+	if err != nil || document == nil || document.KnowledgeBaseID != binding.KnowledgeBaseID {
+		h.fail(c, appserviceError(http.StatusNotFound, "DOCUMENT_NOT_FOUND", "Document was not found", err))
+		return nil, false
+	}
+	return document, true
 }
 
 type pixLabChunkView struct {
@@ -1260,6 +1604,7 @@ type pixLabDocumentView struct {
 	FolderPath           string          `json:"folder_path"`
 	FileType             string          `json:"file_type"`
 	FileSize             int64           `json:"file_size"`
+	FileHash             string          `json:"file_hash,omitempty"`
 	ParseStatus          string          `json:"parse_status"`
 	SummaryStatus        string          `json:"summary_status"`
 	PendingSubtasksCount int             `json:"pending_subtasks_count"`
@@ -1271,6 +1616,10 @@ type pixLabDocumentView struct {
 	LastActivityAt       *time.Time      `json:"last_activity_at,omitempty"`
 	StallState           string          `json:"stall_state,omitempty"`
 	CanReparse           bool            `json:"can_reparse"`
+	// CanUpdate reports whether this principal may replace the stored file in
+	// place. Upload permission alone only covers documents the principal
+	// uploaded; replacing someone else's document needs document:update.
+	CanUpdate bool `json:"can_update"`
 }
 
 func newPixLabDocumentView(document *types.Knowledge, principal types.PixLabPrincipal) pixLabDocumentView {
@@ -1283,13 +1632,14 @@ func newPixLabDocumentView(document *types.Knowledge, principal types.PixLabPrin
 	return pixLabDocumentView{
 		ID: document.ID, Title: document.Title, Description: document.Description,
 		FileName: document.FileName, FolderPath: document.FolderPath,
-		FileType: document.FileType, FileSize: document.FileSize,
+		FileType: document.FileType, FileSize: document.FileSize, FileHash: document.FileHash,
 		ParseStatus: document.ParseStatus, SummaryStatus: document.SummaryStatus,
 		PendingSubtasksCount: document.PendingSubtasksCount,
 		ErrorMessage:         document.ErrorMessage, Tags: tags,
 		CreatedAt: document.CreatedAt, UpdatedAt: document.UpdatedAt,
 		ProcessedAt: document.ProcessedAt, LastActivityAt: document.LastActivityAt,
 		StallState: document.StallState, CanReparse: canReparsePixLabDocument(document, principal),
+		CanUpdate: principal.CanUpdateDocument(document),
 	}
 }
 
@@ -1300,7 +1650,7 @@ func canReparsePixLabDocument(document *types.Knowledge, principal types.PixLabP
 	if document.ParseStatus != types.ParseStatusFailed && document.ParseStatus != types.ParseStatusCancelled {
 		return false
 	}
-	return document.GetMetadata()["pixlab_uploader_user_id"] == principal.UserID
+	return types.WorkbenchDocumentUploaderUserID(document) == principal.UserID
 }
 
 func (h *PixLabWorkbenchHandler) success(c *gin.Context, status int, data any) {
@@ -1337,6 +1687,26 @@ func mapDocumentError(err error) error {
 		return appserviceError(http.StatusBadRequest, "UNSUPPORTED_FILE", "File type is not supported", err)
 	}
 	return err
+}
+
+// mapDocumentUpdateError translates the shared replacement service's sentinels
+// into workbench error codes the browser can act on: retry a busy document, or
+// refresh and re-pick when the document moved underneath the dialog.
+func mapDocumentUpdateError(err error) error {
+	if errors.Is(err, appservice.ErrDocumentReplaceInProgress) {
+		return appserviceError(
+			http.StatusConflict, "UPDATE_IN_PROGRESS",
+			"This document is already being updated; try again when that update finishes", err,
+		)
+	}
+	var precondition *appservice.DocumentReplacePreconditionError
+	if errors.As(err, &precondition) {
+		return appserviceError(
+			http.StatusConflict, "UPDATE_CONFLICT",
+			"This document changed after you opened it; refresh it and try again", err,
+		)
+	}
+	return mapDocumentError(err)
 }
 
 func validateWorkbenchRelativeFileName(value string) error {

@@ -41,6 +41,10 @@ type KnowledgeHandler struct {
 	asynqClient       interfaces.TaskEnqueuer
 	spanRepo          repository.KnowledgeSpanRepository
 	backlog           backlogProbe
+	// documents is the shared in-place replacement service. Both the open API
+	// and the embedding workbench use it, so file swap, cleanup, reparse and the
+	// update audit row happen exactly once.
+	documents *service.DocumentReplaceService
 }
 
 // backlogProbe tells a backlogged document (work still queued) from a stuck
@@ -97,6 +101,7 @@ func NewKnowledgeHandler(
 	asynqClient interfaces.TaskEnqueuer,
 	spanRepo repository.KnowledgeSpanRepository,
 	housekeeping *service.HousekeepingService,
+	documents *service.DocumentReplaceService,
 ) *KnowledgeHandler {
 	var backlog backlogProbe
 	if housekeeping != nil {
@@ -114,6 +119,7 @@ func NewKnowledgeHandler(
 		userSvc:           userSvc,
 		asynqClient:       asynqClient,
 		spanRepo:          spanRepo,
+		documents:         documents,
 	}
 }
 
@@ -2606,6 +2612,222 @@ func (h *KnowledgeHandler) ReparseKnowledge(c *gin.Context) {
 		"success": true,
 		"message": "Knowledge reparse task submitted",
 		"data":    knowledge,
+	})
+}
+
+// ReplaceKnowledgeFileRequest is the multipart body of the in-place update
+// endpoint. Only file, fileName, metadata and expected_file_hash are read.
+type ReplaceKnowledgeFileRequest struct {
+	// File is the new source file (multipart form field "file").
+	File string `json:"-"`
+	// FileName optionally renames or relocates the document inside the
+	// knowledge base. A bare name keeps the current folder; a path moves it.
+	FileName string `json:"file_name"`
+	// Metadata entries are merged into the stored metadata.
+	Metadata map[string]string `json:"metadata"`
+	// ExpectedFileHash is the file hash the caller last saw. When given, the
+	// update is refused (409) if the document changed in the meantime.
+	ExpectedFileHash string `json:"expected_file_hash"`
+}
+
+// ReplaceKnowledgeFile godoc
+// @Summary      原位更新知识文件
+// @Description  用新文件替换已有 file 类型知识的源文件，保留知识 ID、目录、标签与业务关联，清理旧 chunk / 向量 / 图谱并自动重新解析。
+// @Description  文件与现有内容完全一致时不重复解析：返回 changed=false 与现有知识，便于客户端安全重试。
+// @Tags         知识管理
+// @Accept       multipart/form-data
+// @Produce      json
+// @Param        id                path      string  true  "知识ID"  extensions(x-agent=knowledge_id)
+// @Param        file              formData  file    true  "新版文件"
+// @Param        fileName          formData  string  false "可选的新文件名或相对路径"
+// @Param        metadata          formData  string  false "元数据JSON（合并到现有元数据）"
+// @Param        expected_file_hash formData string  false "客户端读取时的文件哈希，用于并发冲突检测"
+// @Success      200  {object}  handler.DataResponse{data=types.Knowledge}  "更新后的知识"
+// @Failure      400  {object}  errors.AppError  "请求参数错误"
+// @Failure      403  {object}  errors.AppError  "权限不足"
+// @Failure      404  {object}  errors.AppError  "知识不存在"
+// @Failure      409  {object}  errors.AppError  "文档正在更新或已被他人更新"
+// @Security     Bearer
+// @Security     ApiKeyAuth
+// @Router       /knowledge/{id}/replace-file [post]
+func (h *KnowledgeHandler) ReplaceKnowledgeFile(c *gin.Context) {
+	ctx := c.Request.Context()
+	logger.Info(ctx, "Start replacing the source file of knowledge")
+
+	id := secutils.SanitizeForLog(c.Param("id"))
+	if id == "" {
+		_ = c.Error(errors.NewBadRequestError("Knowledge ID cannot be empty"))
+		return
+	}
+	if h.documents == nil {
+		_ = c.Error(errors.NewServiceUnavailableError("Document replacement is unavailable"))
+		return
+	}
+
+	// Replacing the source removes the chunks other answers cite, so it needs the
+	// same editor gate as reparse.
+	document, effCtx, err := h.resolveKnowledgeAndValidateKBAccess(c, id, types.OrgRoleEditor)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	maxSizeMB := utils.GetMaxFileSizeMB()
+	maxSize := int64(maxSizeMB) * 1024 * 1024
+	limitUploadBody(c, maxSize)
+	file, err := c.FormFile("file")
+	if err != nil {
+		if isRequestBodyTooLarge(err) {
+			_ = c.Error(errors.NewBadRequestError(fmt.Sprintf("文件大小不能超过%dMB", maxSizeMB)))
+			return
+		}
+		_ = c.Error(errors.NewBadRequestError("File upload failed").WithDetails(err.Error()))
+		return
+	}
+	if file.Size > maxSize {
+		_ = c.Error(errors.NewBadRequestError(fmt.Sprintf("文件大小不能超过%dMB", maxSizeMB)))
+		return
+	}
+
+	customFileName := strings.TrimSpace(c.PostForm("fileName"))
+	var metadata map[string]string
+	if raw := c.PostForm("metadata"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+			_ = c.Error(errors.NewBadRequestError("Invalid metadata format").WithDetails(err.Error()))
+			return
+		}
+	}
+	jsonCheckName := file.Filename
+	if customFileName != "" {
+		if _, base := types.SplitKnowledgeRelativePath(customFileName); base != "" {
+			jsonCheckName = base
+		}
+	}
+	if err := service.ValidateJSONUploadContent(jsonCheckName, file); err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	result, err := h.documents.Replace(effCtx, service.DocumentReplaceRequest{
+		KnowledgeID:      id,
+		File:             file,
+		CustomFileName:   customFileName,
+		Metadata:         metadata,
+		ExpectedFileHash: strings.TrimSpace(c.PostForm("expected_file_hash")),
+		// Keep the open API's upstream-compatible behaviour: identical content on
+		// the same path still answers 409 duplicate_file with the existing row, so
+		// existing clients keep their duplicate handling. The workbench endpoint
+		// opts into 200 + changed=false instead, because its update dialog has to
+		// be safely retryable.
+		TreatUnchangedAsSuccess: false,
+		Origin:                  "api",
+	})
+	if err != nil {
+		// Identical content on the same path is reported as a duplicate so the
+		// open API keeps upstream's contract; hand back the stored row.
+		var duplicate *types.DuplicateKnowledgeError
+		if goerrors.As(err, &duplicate) {
+			existing := duplicate.Knowledge
+			if existing == nil {
+				existing = document
+			}
+			h.handleDuplicateKnowledgeError(c, err, existing, "file")
+			return
+		}
+		if goerrors.Is(err, service.ErrDocumentReplaceInProgress) {
+			_ = c.Error(errors.NewConflictError("该文档正在更新中，请稍后重试"))
+			return
+		}
+		var precondition *service.DocumentReplacePreconditionError
+		if goerrors.As(err, &precondition) {
+			_ = c.Error(errors.NewConflictError("文档已被其他更新修改，请刷新后重试"))
+			return
+		}
+		if appErr, ok := errors.IsAppError(err); ok {
+			_ = c.Error(appErr)
+			return
+		}
+		logger.ErrorWithFields(ctx, err, map[string]interface{}{"knowledge_id": id})
+		_ = c.Error(errors.NewInternalServerError(err.Error()))
+		return
+	}
+
+	logger.Infof(ctx, "Knowledge source file replaced, ID: %s, changed: %t", id, result.Changed)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Knowledge file replaced",
+		"data":    result.Knowledge,
+		"changed": result.Changed,
+	})
+}
+
+// KnowledgeUploadPlanRequest is the preflight body of
+// POST /knowledge-bases/:id/knowledge/upload-plan.
+type KnowledgeUploadPlanRequest struct {
+	Files []service.UploadPlanEntry `json:"files" binding:"required"`
+}
+
+// PlanKnowledgeUploads godoc
+// @Summary      上传冲突预检
+// @Description  在真正上传前，按目录、文件名与内容哈希把一批文件分为新增 / 原位更新 / 未变化 / 需确认，
+// @Description  避免重复上传与静默覆盖。与嵌入式工作台共用同一套判定逻辑。
+// @Tags         知识管理
+// @Accept       json
+// @Produce      json
+// @Param        id       path  string  true  "知识库ID"
+// @Param        request  body  KnowledgeUploadPlanRequest  true  "待上传文件清单"
+// @Success      200  {object}  handler.DataResponse{data=object}  "预检结果"
+// @Failure      400  {object}  errors.AppError  "请求参数错误"
+// @Security     Bearer
+// @Security     ApiKeyAuth
+// @Router       /knowledge-bases/{id}/knowledge/upload-plan [post]
+func (h *KnowledgeHandler) PlanKnowledgeUploads(c *gin.Context) {
+	ctx := c.Request.Context()
+	_, kbID, effectiveTenantID, permission, err := h.validateKnowledgeBaseWriteAccessWithKBID(c, c.Param("id"))
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	if permission != types.OrgRoleAdmin && permission != types.OrgRoleEditor {
+		_ = c.Error(errors.NewForbiddenError("No permission to plan uploads"))
+		return
+	}
+	ctx = types.WithExecutionTenant(ctx, effectiveTenantID)
+	if h.documents == nil {
+		_ = c.Error(errors.NewServiceUnavailableError("Upload planning is unavailable"))
+		return
+	}
+	var request KnowledgeUploadPlanRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		_ = c.Error(errors.NewBadRequestError("Invalid upload plan request").WithDetails(err.Error()))
+		return
+	}
+	if len(request.Files) == 0 || len(request.Files) > 200 {
+		_ = c.Error(errors.NewBadRequestError("files must contain between 1 and 200 entries"))
+		return
+	}
+	for index := range request.Files {
+		entry := &request.Files[index]
+		entry.ClientID = strings.TrimSpace(entry.ClientID)
+		entry.RelativePath = strings.TrimSpace(entry.RelativePath)
+		entry.ContentHash = strings.ToLower(strings.TrimSpace(entry.ContentHash))
+		if entry.ClientID == "" || entry.RelativePath == "" {
+			_ = c.Error(errors.NewBadRequestError("client_id and relative_path are required"))
+			return
+		}
+	}
+	plan, err := h.documents.PlanUploads(ctx, kbID, request.Files)
+	if err != nil {
+		if appErr, ok := errors.IsAppError(err); ok {
+			_ = c.Error(appErr)
+			return
+		}
+		_ = c.Error(errors.NewInternalServerError(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    gin.H{"items": plan.Items, "counts": plan.Counts()},
 	})
 }
 

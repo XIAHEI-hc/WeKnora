@@ -30,6 +30,35 @@ PixLab uses the `X-PixLab-*` backchannel headers, the `pixlab:` WeKnora user
 namespace and the `pixlab-workbench` channel. These values are host-specific
 and must not be reused by another platform.
 
+## Capabilities, including document update
+
+PixLab returns the capability list in both the ticket redemption and the
+principal validation response. WeKnora only consumes it:
+
+| capability | grants |
+|---|---|
+| `read` | enter the workbench and read the bound knowledge base |
+| `upload` | add documents, retry and update **the member's own** documents |
+| `chat` | project chat |
+| `document:update` | update documents uploaded by **other members** of the project |
+
+Grant `document:update` only to roles that may supersede a colleague's source
+document: replacing a file removes the chunks and vectors other answers cite.
+Deployments that do not send the capability keep the previous behaviour —
+every member can still add and update their own uploads.
+
+The in-place update endpoints live under the existing restricted prefix and
+inherit the same Cookie/CSRF/Origin/binding checks:
+
+| Method | Path |
+|---|---|
+| POST | `/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/replace-file` |
+| POST | `/api/v1/pixlab-workbench/projects/:project_code/documents/upload-plan` |
+| GET | `/api/v1/pixlab-workbench/projects/:project_code/documents/:document_id/updates` |
+
+See [document in-place update](./04-document-update.md) for fields, error codes
+and consistency guarantees.
+
 ## Verified release
 
 The native project workbench was built and exercised on 2026-10-07 from the
@@ -145,6 +174,19 @@ The 2026-10-07 local acceptance run also verified:
 - Reloading the iframe used one `/session/resume` request, made no second
   `/session` exchange, and caused PixLab to mint a fresh unused bootstrap
   ticket for the new iframe nonce.
+
+Document update acceptance (see [04-document-update.md](./04-document-update.md)):
+
+- replacing the file behind an existing document keeps its `id` and its folder,
+  and the list shows one document instead of a duplicate;
+- re-submitting identical bytes returns `changed: false` and triggers no new
+  parse;
+- a member holding only `upload` gets `403 DOCUMENT_UPDATE_FORBIDDEN` when
+  replacing somebody else's document; after PixLab grants `document:update` the
+  same request succeeds;
+- a stale `expected_file_hash` returns `409 UPDATE_CONFLICT`;
+- `GET .../documents/:id/updates` lists the update with host, project and both
+  file hashes, and a document id from another project returns 404.
 
 ## Rollback
 

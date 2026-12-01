@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/alicebob/miniredis/v2"
@@ -326,4 +327,70 @@ func assertWorkbenchError(t *testing.T, err error, status int, code string) {
 	require.ErrorAs(t, err, &target)
 	require.Equal(t, status, target.Status)
 	require.Equal(t, code, target.Code)
+}
+
+// newWorkbenchGrantFixture builds the smallest workbench service that can mint a
+// session, returning the service and the KB its binding points at.
+func newWorkbenchGrantFixture(
+	t *testing.T, capabilities []string,
+) (*PixLabWorkbenchService, *types.KnowledgeBase, *pixLabPrincipalClientStub) {
+	t.Helper()
+	mini := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	binding := &types.PixLabProjectBinding{
+		ProjectCode: "PROJECT_P", ProjectName: "Project P", TenantID: 10000,
+		KnowledgeBaseID: "kb-p", AgentID: "agent-p", Status: types.PixLabBindingStatusActive, Revision: 3,
+	}
+	principalClient := &pixLabPrincipalClientStub{principal: types.PixLabPrincipal{
+		UserID: "pixlab-user", ProjectCode: "PROJECT_P", PixLabSessionID: "pixlab-session",
+		PermissionVersion: 2, BindingRevision: 3, Capabilities: capabilities,
+	}}
+	kb := &types.KnowledgeBase{ID: "kb-p", TenantID: 10000}
+	service := NewPixLabWorkbenchServiceWithConfig(
+		PixLabWorkbenchConfig{
+			Enabled: true, InternalBaseURL: "http://pixlab.test", KeyID: "key", Secret: "secret",
+			PublicOrigin: "http://127.0.0.1:5173", SessionTTL: time.Hour, RequestTimeout: time.Second,
+		},
+		&pixLabWorkbenchRepoStub{binding: binding}, redisClient,
+		&pixLabKBServiceStub{kb: kb},
+		&pixLabTenantRepoStub{tenant: &types.Tenant{ID: 10000}},
+		&pixLabKnowledgeServiceStub{}, principalClient,
+	)
+	return service, kb, principalClient
+}
+
+func TestPixLabWorkbenchWriteGrantCoversTheBoundKnowledgeBaseOnly(t *testing.T) {
+	t.Parallel()
+	service, kb, _ := newWorkbenchGrantFixture(t, []string{
+		types.PixLabCapabilityRead, types.PixLabCapabilityUpload, types.PixLabCapabilityChat,
+	})
+	sessionToken, csrfToken, _, _, err := service.ExchangeTicket(context.Background(), "ticket", "PROJECT_P")
+	require.NoError(t, err)
+	_, _, scoped, err := service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	require.NoError(t, err)
+
+	// The service layer (in-place update, reparse) requires this grant; without it
+	// every workbench write would be rejected as "no permission to modify this KB".
+	require.NoError(t, access.RequireKBWrite(scoped, kb),
+		"an upload-capable workbench principal may write the bound knowledge base")
+	require.ErrorIs(t,
+		access.RequireKBWrite(scoped, &types.KnowledgeBase{ID: "kb-other", TenantID: 10000}),
+		access.ErrForbidden,
+		"the grant must not extend to another knowledge base")
+}
+
+func TestPixLabWorkbenchReadOnlyPrincipalGetsNoWriteGrant(t *testing.T) {
+	t.Parallel()
+	service, kb, _ := newWorkbenchGrantFixture(t, []string{
+		types.PixLabCapabilityRead, types.PixLabCapabilityChat,
+	})
+	sessionToken, csrfToken, _, _, err := service.ExchangeTicket(context.Background(), "ticket", "PROJECT_P")
+	require.NoError(t, err)
+	_, _, scoped, err := service.Authenticate(context.Background(), sessionToken, "PROJECT_P", csrfToken, true)
+	require.NoError(t, err)
+
+	require.Equal(t, types.TenantRoleViewer, types.TenantRoleFromContext(scoped))
+	require.ErrorIs(t, access.RequireKBWrite(scoped, kb), access.ErrForbidden,
+		"a project member without upload must not be able to modify the knowledge base")
 }

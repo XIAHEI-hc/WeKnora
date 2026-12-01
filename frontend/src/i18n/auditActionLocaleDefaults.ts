@@ -50,6 +50,7 @@ const KB_ACTIVITY_ACTION_LABELS_EN: Record<string, string> = {
   'knowledge.updated': 'Knowledge updated',
   'knowledge.deleted': 'Knowledge deleted',
   'knowledge.batch_deleted': 'Knowledge batch deleted',
+  'knowledge.file_replaced': 'Knowledge file replaced',
   'knowledge.reparse_started': 'Reparse started',
   'knowledge.parse_canceled': 'Parsing canceled',
   'knowledge.move_started': 'Knowledge move started',
