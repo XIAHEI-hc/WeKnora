@@ -103,3 +103,22 @@ cd frontend && npm ci && npm run type-check && npm run build
 docker build -t weknora-app:e2e -f e2e/upstream-sync/app.Dockerfile .   # 或使用已有构建产物
 cd e2e/upstream-sync && docker compose up -d && python run_e2e.py
 ```
+
+## 7. 真实部署升级实测（2026-12-01）
+
+在仓库 owner 的本机部署上按 [01-database-upgrade.md](./01-database-upgrade.md) 执行了一次真实升级（先备份，再重建镜像并启动）：
+
+| 步骤 | 结果 |
+|---|---|
+| 备份 | `pg_dump -Fc` 11.63 MB（PGDMP 格式、144 个对象可读），上传目录 `weknora-data-files.tar.gz` |
+| 升级前基线 | `schema_migrations = 116`，2 个知识库 / 17 个文档 / 23 个会话 / 52 条消息 |
+| 启动升级 | 日志出现“检测到旧魔改库（116），回退到 114”，随后 `114 → 137`，扩展链 `1` |
+| 升级后数据 | 2 / 17 / 23 / 52，全部保留；`pixlab_project_bindings` 存在；`audit_logs.actor_user_id = 512` |
+| 服务状态 | app `healthy`、postgres `healthy`、docreader `healthy`、frontend 运行中 |
+| 冒烟 | `/` 200、`/weknora-workbench/` 200、工作台深链 200、工作台 1.48 MB 资源 200、`/health` 200、未带票据的工作台 API 返回 401 |
+
+升级过程中发现并修复了一个真实缺陷：`frontend/nginx.conf` 的
+`location ^~ /weknora-workbench/` 使用 `try_files $uri $uri/ …`，`$uri/` 命中目录后
+nginx 因缺少 `index.html` 返回 403，iframe 入口无法打开。已改为
+`index workbench.html` + `try_files $uri $uri/index.html …`，并在运行中的部署上复验
+（`/weknora-workbench/` 与深链均 200）。
