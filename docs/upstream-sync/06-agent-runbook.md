@@ -7,11 +7,11 @@
 
 | 允许 | 禁止 |
 |---|---|
-| 新建 `upgrade/<version>-embedding` 分支、备份分支与 tag | 直接修改或强推 `feature/embedding`、`main` 等长期分支 |
+| 在 `main` 上合并上游，或临时建 `sync/<version>` 分支并以 `main` 为 base 提 PR | 直接修改或强推长期分支而不经构建/测试 |
 | 修改 `migrations/ext/**`、`docs/upstream-sync/**`、`e2e/**` | 修改生产 `.env`、删除 volume、清空数据库 |
 | 以官方实现替换被上游超越的魔改实现（须登记） | 为通过测试而关闭鉴权/CSRF/隔离、跳过测试 |
 | 在容器内执行构建与测试 | 在宿主机安装或升级全局工具链（除非用户明确要求） |
-| 推送升级分支、备份 tag、创建 PR | 合并 PR、触发生产部署 |
+| 推送 `main`、备份 tag、创建临时评审 PR | 合并未验收的 PR、触发生产部署 |
 
 ## 2. 阶段与检查点
 
@@ -25,8 +25,8 @@ P0 版本核实
 
 P1 备份
    - 确认工作区干净（git status --porcelain 为空）
-   - 建 backup/<branch>-pre-<version> 分支 + backup/pre-<version>-<date> tag
-   - 产出：备份 ref 列表
+   - 为当前 main 打注释 tag：backup/pre-<version>-<date>
+   - 产出：备份 tag
 
 P2 预检
    - 计算“双方都改过”的文件集合
@@ -64,9 +64,9 @@ P8 文档
 
 P9 交付
    - 一个 merge commit（信息含冲突决策摘要）
-   - git push origin <升级分支> 与备份 tag
-   - 创建 PR：base=feature/embedding，head=升级分支
-   - 产出：PR 链接
+   - git push origin main 与备份 tag
+   - 可选：需要评审时用临时 sync/<version> 分支提 PR（base=main），合并后立即删除
+   - 产出：main 的新头部（或 PR 链接）
 ```
 
 ## 3. 失败处理
@@ -84,7 +84,7 @@ P9 交付
 ```text
 merge: upgrade to Tencent WeKnora <version> and keep host-bridge embedding
 
-Merges <version> (<N> commits since <base>) into feature/embedding.
+Merges <version> (<N> commits since <base>) into main.
 
 Conflict resolution (<M> content conflicts)
 - <file>: <官方带来的变化> + <魔改如何重新表达>
@@ -102,7 +102,7 @@ Verified: <命令与结果>
 
 1. P0–P9 全部检查点通过，且产出物齐备；
 2. `docs/upstream-sync/05-verification.md` 的数字与实际命令输出一致；
-3. 升级分支上 `git log` 只有一个语义完整的 merge commit（允许后续 fixup 提交，
+3. `main` 上 `git log` 只有一个语义完整的 merge commit（允许后续 fixup 提交，
    但每个都要说明原因）；
-4. PR 已创建且描述里链接了 05 与 07；
-5. 长期分支、生产环境未被改动。
+4. 若使用了临时评审分支，已在合并后删除，仓库仍只有一个分支；
+5. 生产环境未被改动，备份 tag 存在且指向合并前头部。
