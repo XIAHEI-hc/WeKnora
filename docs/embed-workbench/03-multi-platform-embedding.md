@@ -46,14 +46,16 @@ WeKnora 使用服务端项目绑定把宿主业务项目映射到知识范围：
 |---|---|---|
 | `project_code` | 宿主和 WeKnora 共同认可的稳定项目代码 | 来自受信任 ticket，不接受浏览器随意切换 |
 | `tenant_id` | WeKnora 工作空间 | 必须存在且与绑定一致 |
-| `knowledge_base_id` | 当前项目可访问的知识库 | 查询、上传、预览、chunk 和引用都再次校验 |
+| `knowledge_base_id` | 项目私有库（联合范围的 `PROJECT` 源；公共源经映射单独解析） | 查询、上传、预览、chunk 和引用都再次校验 |
 | `agent_id` | 当前项目使用的问答 Agent | 由服务端注入，浏览器不能覆盖 |
 | `status` | 绑定状态 | 非 `active` 不得建立或恢复会话 |
 | `revision` | 绑定版本 | 变化后使旧 principal/session 失效 |
 
-当前 wire contract 为一个项目绑定一个主要知识库和一个 Agent。若未来一个项目需要组合
-多个知识库，应在服务端绑定模型和所有读写接口中统一扩展知识库集合，并补齐跨库授权
-测试；不能只在前端拼接多个知识库 ID。
+当前 wire contract 为一个项目绑定一个主要知识库和一个 Agent。项目**私有库**仍然唯一，
+但真实可检索范围自「项目知识空间」起是「私有库 + 宿主授权给该项目的公共源」，见下文
+§2.5 与 [项目知识空间](./05-knowledge-spaces.md)。若未来一个项目需要绑定多个私有知识库，
+应在服务端绑定模型和所有读写接口中统一扩展知识库集合，并补齐跨库授权测试；不能只在前端
+拼接多个知识库 ID。
 
 ### 2.3 WeKnora 原生能力层
 
@@ -63,7 +65,8 @@ WeKnora 复用自己的知识库、文档、问答、引用和会话组件。宿
 受限工作台 API 必须执行以下收敛：
 
 - 会话按宿主用户命名空间和 `project_code` 双重过滤；
-- 知识库、文档、preview、chunk、引用和上传固定在项目绑定范围内；
+- 私有库、文档、preview、chunk、引用和上传固定在项目绑定范围内；联合检索引用的公共源
+  也必须属于当前项目已授权的 `source_ref` 集合；
 - 问答请求忽略客户端提交的 KB/Agent 范围，使用绑定值；
 - 写请求要求 CSRF 和 capability；
 - 长时间流式回答期间持续复核宿主授权；
@@ -98,20 +101,39 @@ WeKnora 复用自己的知识库、文档、问答、引用和会话组件。宿
 `POST /api/v1/knowledge-bases/:id/knowledge/upload-plan`，两者与嵌入接口共用同一个
 `DocumentReplaceService`，不存在第二套文件替换逻辑。
 
+### 2.5 知识空间（可选）
+
+在单私有库之上还支持一种可协商的联合范围：`PROJECT`（项目私有库，唯一可写目标）+
+`PUBLIC`（组织维护、按项目授权的公共库，项目只读）。宿主在 principal 复核响应里返回
+`features: ["public_project_knowledge"]` 和 `public_sources` 时启用；不返回则完全保持
+旧的单库行为。
+
+- 浏览器只看到逻辑源 `source_ref`，物理 tenant/KB 由服务端
+  `pixlab_public_source_bindings` 映射；
+- `scope_revision` 是宿主掌握的范围版本；变化时进行中的流式回答会被取消，
+  `continue-stream` 返回 409 `SCOPE_CHANGED`；
+- 答案记录 `answer_source_lineage`；撤权后历史答案整体收起，不再进入下一轮上下文。
+
+宿主侧字段契约见 [宿主 iframe 接入指南](./06-host-iframe-integration.md)第 11 节，
+WeKnora 侧实现见 [项目知识空间](./05-knowledge-spaces.md)。
+
 ## 3. 建立会话的时序
 
 ```text
 1. 用户登录宿主平台并点击知识服务入口
 2. 宿主加载同源 /weknora-workbench/projects/<project_code>
-3. iframe 发送带 nonce 的 ready 消息
+3. iframe 发送 wk-workbench.ready（带 version 和 nonce；无会话提示时每 1s 重播）
 4. 宿主后端验证登录、项目权限并签发一次性 ticket
-5. 宿主将 ticket、project_code 和 nonce 发送给 iframe
+5. 宿主回发 workbench.bootstrap：{nonce, ticket, project_code}
 6. WeKnora 按 project_code 选择已注册的宿主适配器
 7. WeKnora 通过该适配器的独立 HMAC backchannel 兑换 ticket
 8. WeKnora 查询服务端项目绑定，创建受限 HttpOnly/CSRF 会话
 9. iframe 只通过受限工作台 API 访问绑定知识库和 Agent
-10. 刷新时优先 resume，并重新验证宿主 principal 与绑定 revision
+10. 刷新时优先 resume（csrf 旋转、TTL 不延长），并重新验证宿主 principal 与绑定 revision
 ```
+
+消息字段、校验规则、宿主页面示例与验收清单见
+[宿主 iframe 接入指南](./06-host-iframe-integration.md)。
 
 ticket 只能使用一次，不能放入 URL；HMAC 请求必须包含 timestamp 和 nonce，并使用 replay
 cache；日志必须脱敏 ticket、session token 和 CSRF token。
@@ -129,6 +151,8 @@ cache；日志必须脱敏 ticket、session token 和 CSRF token。
 | 内部网络 | `pixlab-internal` | `memorylab-internal` |
 
 两者共享原生前端 bundle 和兼容 API 路径，但不共享认证配置、principal、项目绑定或知识库。
+两个宿主都可通过 principal 的 `features` 选择是否启用[知识空间](./05-knowledge-spaces.md)，
+该选择不影响彼此的认证与绑定。
 
 ## 5. 新平台接入清单
 
@@ -141,8 +165,10 @@ cache；日志必须脱敏 ticket、session token 和 CSRF token。
 5. 建立服务端项目绑定，记录 tenant、知识库、Agent、状态和 revision。
 6. 在宿主同源代理中只开放 workbench 页面和受限 API 前缀。
 7. 复用 WeKnora 原生 UI，不创建第二套聊天页面或面向终端用户的项目选择页。
-8. 增加配置、签名、命名空间、项目绑定、跨用户、跨项目和跨知识库自动化测试。
-9. 新增该平台自己的部署文档、配置矩阵、回滚步骤和验收证据。
+8. 按[宿主 iframe 接入指南](./06-host-iframe-integration.md)实现同源代理、postMessage
+   握手和两个 HMAC 背通道端点，并逐项通过其验收清单。
+9. 增加配置、签名、命名空间、项目绑定、跨用户、跨项目和跨知识库自动化测试。
+10. 新增该平台自己的部署文档、配置矩阵、回滚步骤和验收证据。
 
 当前实现已经注册 PixLab 和 MemoryLab。新增宿主仍需显式开发、测试和部署适配器；仅增加
 一组环境变量不会自动获得可信接入能力。
@@ -180,6 +206,9 @@ Cookie 迁移和回滚方案，不能在新增宿主时直接破坏已有 PixLab
 
 ## 8. 平台文档
 
+- [宿主 iframe 接入指南](./06-host-iframe-integration.md)
+- [项目知识空间](./05-knowledge-spaces.md)
+- [文档原位更新](./04-document-update.md)
 - [PixLab/CIS 部署与验收](./01-pixlab-deployment.md)
 - [MemoryLab/MRA 部署与验收](./02-memorylab-deployment.md)
 - [原生项目工作台能力与接口矩阵](./02-native-project-capabilities.md)

@@ -41,6 +41,24 @@ PixLab 是项目、成员、公共目录、项目授权与 `scope_revision` 的�
 新建知识库必须写入租户默认 `EmbeddingModelID`/`SummaryModelID`（`types.PickDefaultModel`）
 与切片默认（512/50），否则文档解析会失败；幂等/重试路径会为旧库补齐（repair）。
 
+### 2.1 宿主侧的 principal 契约
+
+联合检索不需要新增 iframe 消息，也不新增浏览器接口路径；宿主只需在 ticket 兑换和
+principal 复核响应里如实返回范围字段：
+
+| 字段 | 必填 | 作用 |
+|---|---|---|
+| `features` | 启用时必填 | 必须包含 `public_project_knowledge`，否则即使带了 `public_sources` 也按单库旧行为 |
+| `scope_revision` | 建议 | 范围版本；用于流式取消与续流拒绝 |
+| `public_sources` | 建议 | 授权给该项目的公共源，字符串或 `{source_ref,label,revision}` |
+| `organization_id` | 共享时需要 | 公共库所属组织，参与跨租户共享判定 |
+| `host` | 建议 | 宿主标识，写入 lineage 与审计 |
+| `unavailable_public_sources` | 可选 | 已授权但暂不可用的源，用于 `partial` 覆盖状态 |
+
+旧宿主不返回这些字段时行为完全不变（只有 `PROJECT`），因此可以分两步升级：先部署
+WeKnora 侧，再逐步给宿主加字段。字段语义与完整示例见
+[宿主 iframe 接入指南](./06-host-iframe-integration.md)第 6.3 节。
+
 ## 3. 工作台语义
 
 - `GET /context` 增加 `scope_revision`、`sources[]`（PROJECT 在前、PUBLIC 在后，含 `ref/kind/label/knowledge_base_id/writable/document_count/status`）、
@@ -75,6 +93,10 @@ HMAC（好/坏签名/过期/重放/未配置）、provision 幂等与修复、�
 ## 5. 部署与回滚
 
 - 部署：构建二进制与当前 `migrations/` 同源镜像，重建 app；`AUTO_MIGRATE=true` 时自动执行扩展迁移。
+  可用 `scripts/build_knowledge_spaces_image.sh` 一次性完成：它从当前树构建二进制，并用当前
+  `migrations/` 覆盖基础镜像里的旧副本。基础镜像自带的 migrations 过期时，扩展链 `000002`
+  会被静默跳过、新表不会出现，启动日志也不会报错——这正是该脚本存在的原因。成功标志是启动
+  日志出现 `Fork extension migrations are up to date (version: 2)`。
 - 配置：`PIXLAB_DEFAULT_TENANT_ID`(10000)、`PIXLAB_PUBLIC_SOURCE_TENANT_ID`(0=同租户)、
   `PIXLAB_PUBLIC_SHARE_ORG_ID`、`PIXLAB_PUBLIC_ORIGIN`。
 - 回滚：**能力开关回滚**。PixLab 关闭 `PUBLIC_PROJECT_KNOWLEDGE_ENABLED` 后 principal 不再携带

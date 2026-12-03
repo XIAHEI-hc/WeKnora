@@ -10,6 +10,7 @@
 | 项目绑定 | `pixlab_project_bindings`（`migrations/ext/**`） | 保留，迁移迁入扩展链 |
 | 用户隔离 | `sessions.user_id = <platform>:<subject>` | 保留；上游新增 `owner_auth_source` 与之并存 |
 | 知识库隔离 | 受限 API 全部按绑定 `knowledge_base_id` 收敛 | 保留；新增 Wiki/图谱/文档分片受限接口 |
+| 项目知识空间（PUBLIC+PROJECT 联合检索） | `pixlab_scope.go`、`pixlab_public_source.go`、`migrations/ext/**/000002_knowledge_spaces` | 保留；principal `features` 开关，未开启时保持单私有库旧行为 |
 | 受限 API | `/api/v1/pixlab-workbench/projects/:project_code/**` | 保留；仍注册在全局鉴权之前 |
 | PixLab 平台适配 | `X-PixLab-*`、`pixlab:`、`pixlab-workbench` channel | 保留 |
 | MemoryLab 平台适配 | `X-MemoryLab-*`、`memorylab:`、`memorylab-workbench` channel、固定 `MEMORYLAB_MRA` | 保留 |
@@ -59,6 +60,10 @@
 | 会话 channel | `pixlab-workbench` | `memorylab-workbench` | 参与 QA 请求 |
 | 会话 TTL | `PIXLAB_WORKBENCH_SESSION_TTL` | `MEMORYLAB_WORKBENCH_SESSION_TTL` | 秒 |
 | 公共 Origin | `PIXLAB_PUBLIC_ORIGIN` | `MEMORYLAB_PUBLIC_ORIGIN` | 精确匹配，无尾斜杠 |
+| 项目私有库租户 | `PIXLAB_DEFAULT_TENANT_ID` | — | 知识空间解析私有库归属（参考值 10000） |
+| 公共源租户 | `PIXLAB_PUBLIC_SOURCE_TENANT_ID` | — | `0` 表示与私有库同租户 |
+| 公共源共享组织 | `PIXLAB_PUBLIC_SHARE_ORG_ID` | — | 跨租户共享时的组织 ID |
 | 内部网络 | `PIXLAB_DOCKER_NETWORK` | `MEMORYLAB_DOCKER_NETWORK` | Docker 覆盖文件使用 |
 
-详见 [docs/embed-workbench/](../embed-workbench/README.md)。
+详见 [docs/embed-workbench/](../embed-workbench/README.md)；新宿主接入协议见
+[宿主 iframe 接入指南](../embed-workbench/06-host-iframe-integration.md)。

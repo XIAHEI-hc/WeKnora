@@ -2,8 +2,9 @@
 
 MemoryLab is an independent registered host of WeKnora's multi-platform native
 project workbench. Read the
-[multi-platform embedding architecture](./03-multi-platform-embedding.md)
-before this host-specific deployment guide.
+[multi-platform embedding architecture](./03-multi-platform-embedding.md) and
+the [host iframe integration guide](./06-host-iframe-integration.md) before this
+host-specific deployment guide.
 
 MemoryLab reuses the same constrained native workbench surface as PixLab while
 keeping a separate host bridge, user namespace, project binding, and knowledge
@@ -38,6 +39,11 @@ MemoryLab uses `X-MemoryLab-*`, the `memorylab:` user namespace and the
 `pixlab:` users or the CIS knowledge-base binding. A CIS-only question returning
 no supporting evidence in MemoryLab is an expected and required isolation
 result.
+
+MemoryLab may also opt into joint `PROJECT` + `PUBLIC` retrieval by returning
+`features: ["public_project_knowledge"]`, `scope_revision` and `public_sources`
+from its bridge. Without those fields WeKnora keeps the single-library
+behaviour; see [knowledge spaces](./05-knowledge-spaces.md).
 
 ## Capabilities and document update
 

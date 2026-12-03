@@ -2,8 +2,10 @@
 
 PixLab is one registered host of WeKnora's multi-platform native project
 workbench, not the owner of the embedding capability. Read the
-[multi-platform embedding architecture](./03-multi-platform-embedding.md)
-before this host-specific deployment guide.
+[multi-platform embedding architecture](./03-multi-platform-embedding.md) and
+the [host iframe integration guide](./06-host-iframe-integration.md) (iframe
+handshake, backchannel endpoints, proxy and acceptance checklist) before this
+host-specific deployment guide.
 
 The PixLab workbench is served from the same public origin as PixLab. PixLab's
 gateway forwards only these two path prefixes to WeKnora:
@@ -58,6 +60,36 @@ inherit the same Cookie/CSRF/Origin/binding checks:
 
 See [document in-place update](./04-document-update.md) for fields, error codes
 and consistency guarantees.
+
+## Knowledge spaces (PUBLIC + PROJECT)
+
+PixLab may grant a project access to organization-maintained public sources on
+top of its private knowledge base. The workbench then resolves one server-side
+scope and answers across `PROJECT` (writable) and `PUBLIC` (read-only) libraries;
+the browser only ever sees logical `source_ref`s. The feature is opt-in through
+the principal: PixLab must return `features: ["public_project_knowledge"]`,
+`scope_revision` and `public_sources` from its bridge, otherwise WeKnora keeps
+the previous single-library behaviour. See
+[knowledge spaces](./05-knowledge-spaces.md) for the WeKnora-side contract,
+citations, re-authorization and rollback rules, and
+[iframe guide §11](./06-host-iframe-integration.md) for the exact principal
+fields.
+
+The deployment build must ship the binary and the current `migrations/`
+directory together. The base image may carry a stale extension chain, in which
+case `000002_knowledge_spaces` is skipped and the new tables never appear.
+`scripts/build_knowledge_spaces_image.sh` rebuilds the binary from the current
+tree and replaces `/app/migrations` in one step; a healthy start logs
+`Fork extension migrations are up to date (version: 2)`.
+
+Configuration for the scope:
+
+| Owner | Variable | Purpose |
+|---|---|---|
+| PixLab | `PUBLIC_PROJECT_KNOWLEDGE_ENABLED` | Opt a project into joint retrieval; off falls back to the single private library |
+| WeKnora | `PIXLAB_DEFAULT_TENANT_ID` | Tenant that owns project private libraries (reference `10000`) |
+| WeKnora | `PIXLAB_PUBLIC_SOURCE_TENANT_ID` | Tenant for public sources; `0` means same tenant |
+| WeKnora | `PIXLAB_PUBLIC_SHARE_ORG_ID` | Organization used for cross-tenant sharing |
 
 ## Verified release
 

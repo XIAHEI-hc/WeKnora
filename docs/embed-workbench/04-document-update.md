@@ -3,6 +3,8 @@
 本文件描述 WeKnora 多平台原生工作台在 iframe 嵌入模式下开放的“已有文档内容更新”能力。
 它不是 PixLab 专属功能：嵌入接口、权限模型、冲突检测和审计记录都属于通用的多平台
 Embedding 扩展体系，PixLab 与 MemoryLab 共用同一套实现，未来宿主平台按同样的方式接入。
+iframe 握手、同源代理与宿主后端的通用接入步骤见
+[宿主 iframe 接入指南](./06-host-iframe-integration.md)，本文只讲更新能力本身。
 
 ## 1. 目标与范围
 

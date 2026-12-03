@@ -25,13 +25,13 @@
 
 | # | 原生界面操作 | 状态 | 受限接口或部署路径 | 约束与证据 |
 |---:|---|---|---|---|
-| 1 | 项目身份与绑定 | 已实现 | `POST /session`、`POST /session/resume`、`GET /projects/:p/context` | ticket 一次性兑换；HttpOnly Cookie；恢复时重新校验成员/绑定并旋转 CSRF，不延长 Redis TTL |
+| 1 | 项目身份与绑定 | 已实现 | `POST /session`、`POST /session/resume`、`GET /projects/:p/context` | ticket 一次性兑换；HttpOnly Cookie；恢复时重新校验成员/绑定并旋转 CSRF，不延长 Redis TTL；context 另含 `scope_revision`、`sources[]`、`coverage`、`features[]` |
 | 2 | 原生菜单/知识库入口 | 已实现 | `GET /projects/:p/context` | `menu.vue` 只导航绑定 KB 与项目会话；项目 router 使用 allowlist |
 | 3 | 原生会话列表 | 已实现 | `GET /projects/:p/sessions?page=&size=` | 当前宿主命名空间 user ID 与 project code 双重过滤；菜单分页加载，不固定首 100 条 |
 | 4 | 创建会话 | 已实现 | `POST /projects/:p/sessions` | 服务端写入宿主专属用户前缀、project code；客户端不能覆盖 KB/Agent |
 | 5 | 会话详情和消息 | 已实现 | `GET /sessions/:id`、`GET /sessions/:id/messages?limit=&before_time=` | 深链接先执行 owned-session 校验；消息上滚游标分页、去重并保持滚动位置 |
 | 6 | 删除/停止会话 | 已实现 | `DELETE /sessions/:id`、`POST /sessions/:id/stop` | 当前用户 + 当前项目；写请求要求 CSRF；跨用户/项目返回 404 |
-| 7 | 流式问答/续流 | 已实现 | `POST /sessions/:id/answers`、`GET /sessions/:id/continue-stream` | Agent/KB 由绑定注入；SSE 使用 Cookie/CSRF，不产生普通 WeKnora JWT；流期间每 2 秒复核当前宿主授权，撤权时同时关闭连接与后台生成 |
+| 7 | 流式问答/续流 | 已实现 | `POST /sessions/:id/answers`、`GET /sessions/:id/continue-stream` | Agent/KB 由绑定注入；SSE 使用 Cookie/CSRF，不产生普通 WeKnora JWT；流期间每 2 秒复核当前宿主授权，撤权或 `scope_revision` 变化时同时关闭连接与后台生成；续流遇范围变化返回 409 `SCOPE_CHANGED` |
 | 8 | 目录树 | 已实现 | `GET /projects/:p/folders` | 只读取绑定 KB；原生 `KbFolderTree` 展示 |
 | 9 | 文档列表 | 已实现 | `GET /projects/:p/documents` | 支持分页、精确目录、关键字、解析状态和白名单排序；最大页大小 100 |
 | 10 | 单文件上传 | 已实现 | `POST /projects/:p/documents` | 需要 `upload` capability 和 CSRF；文件名、大小、类型及相对路径校验 |
@@ -50,6 +50,24 @@
 | 23 | 更新授权 | 已实现 | capability `document:update` | 覆盖他人文档必须由宿主显式授予；跨项目/跨知识库返回 404；服务端逐请求校验，不依赖前端隐藏 |
 | 24 | 批量上传冲突检测 | 已实现 | `POST /projects/:p/documents/upload-plan` | 按目录 + 文件名 + 内容 MD5 分类为新增/原位更新/未变化/需确认；歧义必须选择目标，未变化不上传不解析 |
 | 25 | 更新记录 | 已实现 | `GET /projects/:p/documents/:id/updates`、`knowledge.file_replaced` | 记录时间、操作者、宿主、项目、新旧 Hash/大小、结果；查看历史文件版本与回滚不在本阶段 |
+
+## 知识空间（PUBLIC + PROJECT）
+
+绑定仍只固定项目私有库与 Agent，但一次提问可以同时检索宿主授权给该项目的公共源：
+`PUBLIC` 只读、`PROJECT` 唯一可写，浏览器只看到逻辑 `source_ref`。启用与字段契约见
+[项目知识空间](./05-knowledge-spaces.md)和
+[iframe 接入指南](./06-host-iframe-integration.md)第 11 节。
+
+界面与接口上的可见变化：
+
+| 位置 | 变化 |
+|---|---|
+| 范围栏（`KnowledgeScopeBar.vue`） | 展示当前范围、每个源的文档数与状态、`partial/unconfigured` 提示 |
+| `GET /context` | 新增 `scope_revision`、`sources[]`（PROJECT 在前）、`coverage`、`features[]` |
+| 回答消息 | 带 `visibility`、`sources_used`、`coverage`、`failed_sources`、`no_match` |
+| 引用抽屉 | 每条引用带 `source_kind/ref/label`、版本与定位；公共源显示来源徽章 |
+| 历史/原文/片段 | 按当前范围重鉴权；撤权答案收起为 `redacted_scope_changed`，标题降级 |
+| `POST answers` | 客户端传入的 KB/Agent/scope 覆盖一律忽略；范围未配置时不进入问答 |
 
 ## 项目模式隐藏控件
 
